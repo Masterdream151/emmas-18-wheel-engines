@@ -89,7 +89,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
 #board{position:absolute;left:50%;top:calc(var(--st) + 26px);transform:translateX(-50%);width:min(88vw,380px);padding:20px 20px 14px;border-radius:20px;box-shadow:inset 0 0 0 4px var(--sign),inset 0 0 0 7px #fff,0 6px 0 #06391f,0 14px 30px #0006}
 #board::before,#board::after{content:"";position:absolute;bottom:100%;width:12px;height:60vh;background:linear-gradient(90deg,#8b949c,#eef2f5 45%,#79828a)}
 #board::before{left:16%}#board::after{right:16%}
-#board h1{margin:0;font-size:clamp(50px,17.5vw,72px);line-height:1;display:grid;grid-template-columns:1fr auto;align-items:center}
+#board h1{margin:0;font-size:clamp(50px,17.5vw,72px);line-height:1;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
 #board .em{font:400 1.24em/.92 Yellowtail,"Brush Script MT",cursive;padding:.06em 0 0 .06em;color:#fff}
 #board .en{grid-column:1/-1;font-weight:900;font-size:1.13em;line-height:.86;padding-top:.06em;letter-spacing:.005em}
 #board svg{width:1.42em;height:1.42em;margin:-.12em -.02em -.2em 0;transform:rotate(9deg)}
@@ -692,14 +692,23 @@ const dockPrice = () => [80, 140, 220][Math.min(2, G.docks.filter(d => d.open).l
 
 /* ---------- saving: this browser, plus your Claude account when the game runs there ---------- */
 const KEY = 'big-rig-harvest'; /* the game's first name: keep it, or everyone's saved progress is lost */ let cloud = null, cloudT = 0;
-function takeSave(o){ if (!o || typeof o !== 'object' || !(o.level >= 1)) return false; S.level = Math.floor(o.level); S.coins = Math.max(0, +o.coins || 0); for (const k in S.b) if (o.b && o.b[k] >= 0) S.b[k] = +o.b[k]; if (typeof o.sound === 'boolean') S.sound = o.sound; S.run = o.run || null; return true; }
+let frozen = false;   // set just before the whole game is swapped for another save, so the old one can't be written over it
+function cleanSave(o){
+  if (!o || typeof o !== 'object' || !(o.level >= 1)) return null; const c = { v: 1, level: Math.floor(o.level), coins: Math.max(0, Math.floor(+o.coins) || 0), b: { ...S.b }, sound: typeof o.sound === 'boolean' ? o.sound : S.sound, run: o.run || null };
+  for (const k in c.b) if (o.b && o.b[k] >= 0) c.b[k] = Math.floor(+o.b[k]); return c;
+}
+function takeSave(o){ const c = cleanSave(o); if (c) Object.assign(S, c); return !!c; }
 function save(run = true){
+  if (frozen) return;
   if (run && G.L && !G.over) S.run = { n: S.level, colors: G.L.trucks.map(t => t.color).join(''), out: G.L.trucks.filter(t => !t.inLot).map(t => t.id), q: G.q.map(o => o.c).join(''),
     docks: G.docks.map(d => d.open ? (d.truck ? [d.truck.id, d.truck.load] : 0) : -1) };
   if (G.over) S.run = null;
   try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
   if (cloud) { clearTimeout(cloudT); cloudT = setTimeout(() => cloud.set(JSON.parse(JSON.stringify(S))).catch(() => {}), 2500); }
 }
+/* what cloud.js needs from the game. cloud.js only runs on the website version */
+const Emma = window.Emma = { S, key: KEY, fresh: true, clean: cleanSave, save: () => save(), freeze: () => { frozen = true; }, layout: () => layoutArt(), say: (t, ms) => say(t, ms), account: null, accountLabel: null,
+  hold: () => { const was = G.paused; G.paused = true; return () => { G.paused = was; }; } };
 async function linkCloud(){
   try {
     if (!window.claude || !claude.use) return; const [db, user] = await Promise.all([claude.use('db'), claude.use('user')]); if (!db || !user) return;
@@ -936,7 +945,7 @@ function hide(){ $('modal').hidden = true; G.paused = false; }
 function pauseMenu(){
   if (G.over || !$('modal').hidden) return; G.mode = null; hush(); hud();
   show('Paused', '<p>Tap a truck to drive it out the way its arrow points. Park colors that match the crates at the front of the belt. Bobtails haul 4 crates, short trailers 6, full rigs 10.</p><claude-share style="--claude-color:#fff"></claude-share>',
-    [['Keep driving', 'go', hide], [S.sound ? 'Sound is on' : 'Sound is off', '', e => { S.sound = !S.sound; e.textContent = S.sound ? 'Sound is on' : 'Sound is off'; save(); sfx.toot(); }], ['Restart level', '', restart]]);
+    [['Keep driving', 'go', hide], [S.sound ? 'Sound is on' : 'Sound is off', '', e => { S.sound = !S.sound; e.textContent = S.sound ? 'Sound is on' : 'Sound is off'; save(); sfx.toot(); }], ['Restart level', '', restart], ...(Emma.account ? [[Emma.accountLabel(), '', Emma.account]] : [])]);
 }
 
 /* ---------- first-level pointer ---------- */
@@ -963,7 +972,7 @@ cv.addEventListener('pointerdown', e => {
 $('pause').onclick = () => { audioOn(); pauseMenu(); };
 $('bPaint').onclick = () => { audioOn(); doPaint(); }; $('bSort').onclick = () => { audioOn(); doSort(); }; $('bLift').onclick = () => { audioOn(); toggleLift(); };
 $('play').onclick = () => { audioOn(); sfx.horn(); $('title').hidden = true; clearTimeout(artT); document.body.classList.remove('intro'); G.paused = false; G.idle = 0; fitCamera(); };
-addEventListener('keydown', e => { if (e.key === 'Escape') { if ($('modal').hidden && $('title').hidden) pauseMenu(); else if (!G.over && $('title').hidden) hide(); } });
+addEventListener('keydown', e => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { if ($('modal').hidden && $('title').hidden) pauseMenu(); else if (!G.over && $('title').hidden) hide(); } });
 addEventListener('resize', () => { fitCamera(); layoutArt(); }); addEventListener('pointerup', audioOn);
 document.addEventListener('visibilitychange', () => { if (document.hidden) { save(); if (ac) ac.suspend().catch(() => {}); } else if (ac) ac.resume().catch(() => {}); });
 
@@ -1007,7 +1016,7 @@ function frame(now){
 }
 
 function start(kept){
-  let had = null; try { had = JSON.parse(localStorage.getItem(KEY)); } catch (e) {} takeSave(kept && kept.level ? kept : had);
+  let had = null; try { had = JSON.parse(localStorage.getItem(KEY)); } catch (e) {} Emma.fresh = !had; takeSave(kept && kept.level ? kept : had);
   try { initScene(); } catch (e) { console.error(e); $('fail').hidden = false; return; }
   document.body.classList.add('intro'); loadLevel(S.level, S.run); update(0); requestAnimationFrame(frame); linkCloud();
   if (document.fonts && document.fonts.load) document.fonts.load('900 40px Overpass').then(() => { buildYard(G.L); }).catch(() => {});
@@ -1016,5 +1025,6 @@ buildArt();
 if (typeof THREE === 'undefined') $('fail').hidden = false;
 else { const hot = window.claude && window.claude.hot; if (hot && hot.snapshot) hot.snapshot(() => { save(); return JSON.parse(JSON.stringify(S)); }); if (hot && hot.ready) hot.ready(start); else start(hot && hot.data); }
 </script>
+<script type="module">/* online saves and login: website version only */ if (!window.claude && location.protocol.startsWith("http")) import("./cloud.js?v=1").catch(() => {});</script>
 </body>
 </html>

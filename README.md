@@ -16,6 +16,28 @@ A 3D traffic jam puzzle for phones and computers. Tap a truck to drive it out of
 - **Airlift** sends a helicopter for any truck, even a blocked one.
 - **Sort** moves the crates your parked trucks need to the front.
 
+## Online saves and login
+
+This works on the website version only.
+
+- **Guests:** once a player moves a truck, they are signed in to Firebase anonymously and backed up. There is no login screen. A guest belongs to one browser.
+- **Email login:** optional, on the home screen and in the pause menu. Signing up keeps the same player and save. Logging in on another phone brings the game over, and players stay logged in.
+- **Two phones:** the newer game wins by itself. If both have moved on since they last matched, the player picks which to keep.
+
+The save in the browser always comes first, so the game works offline or if Firebase is down.
+
+In the Firebase console, Authentication needs **Anonymous** and **Email/Password** turned on, and Firestore needs a database with the rules in `firebase/firestore.rules`. Never commit a service account key.
+
 ## Files
 
-The whole game is in `index.html`, artwork included. It loads the three.js library and its fonts from the internet, so it needs a connection to start. Progress is saved in the browser you play in.
+| File | What it holds |
+|---|---|
+| `index.html` | The whole game, artwork included |
+| `cloud.js` | When to save, when to bring a game over, and the login screens |
+| `firebase-config.js` | The project's public web config. Blank turns online saves off |
+| `firebase/firebase.js` | Sign-in, login and the online save |
+| `firebase/firestore.rules` | Security rules. Publish changes in the Firebase console |
+| `firebase.bundle.js` | Generated from `firebase/firebase.js` plus the Firebase SDK, with `npm run build:firebase` |
+| `tests/cloud` | Checks logins and syncing without touching the real project. See the top of `check.py` |
+
+The game loads three.js and its fonts from the internet, so it needs a connection to start. After changing `cloud.js` or the bundle, raise the `?v=` number where each is loaded, so phones don't mix old and new files.

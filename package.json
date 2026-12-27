@@ -1,0 +1,13 @@
+{
+  "name": "emmas-18-wheel-engines",
+  "private": true,
+  "description": "A 3D truck-lot puzzle game in one HTML file, with online saves.",
+  "scripts": {
+    "start": "python3 -m http.server 8080",
+    "build:firebase": "esbuild firebase/firebase.js --bundle --minify --format=esm --target=es2020 --external:./firebase-config.js --legal-comments=none --outfile=firebase.bundle.js"
+  },
+  "devDependencies": {
+    "firebase": "^12.19.0",
+    "esbuild": "^0.28.2"
+  }
+}
