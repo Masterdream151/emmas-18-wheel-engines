@@ -33,6 +33,7 @@ In the Firebase console, Authentication needs **Anonymous** and **Email/Password
 | File | What it holds |
 |---|---|
 | `index.html` | The whole game, artwork included |
+| `preview.jpg` | The picture that shows when someone sends the link (1200 x 630) |
 | `cloud.js` | When to save, when to bring a game over, and the login screens |
 | `firebase-config.js` | The project's public web config. Blank turns online saves off |
 | `firebase/firebase.js` | Sign-in, login and the online save |
