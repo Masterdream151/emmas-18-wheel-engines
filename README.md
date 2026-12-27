@@ -10,6 +10,17 @@ A 3D traffic jam puzzle for phones and computers. Tap a truck to drive it out of
 - Four docks are open. Three more can be opened with coins.
 - If every dock is full and none of the trucks match the next crate, the docks are jammed.
 
+## Levels
+
+There is no last level. Each one is built on the phone from its number, so everyone gets the same level 200.
+
+- Trucks are laid out in patterns: hearts, stars, a tire, a corgi paw, Emma's boot and many more. Every pattern shows up before any comes back, with a new layout each time.
+- Level 18 and every 50th level spell out their own number in trucks.
+- The place changes every 10 levels: farm, autumn, snow, desert, blossom, beach, sunset and night.
+- The crate line is written from a secret winning run, so every level can be beaten without power-ups.
+
+To add a pattern, add a line to `PATTERNS` in `index.html`. If existing layouts change, raise `LEVEL_MAKER` too, so half-played levels restart instead of loading wrong. Level numbers, coins and power-ups are never affected.
+
 ## Power-ups
 
 - **Repaint** shuffles the colors of the trucks in the lot.

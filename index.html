@@ -134,12 +134,13 @@ const ART = {"sky": "#98d2ea", "road": "#b1bbc7", "home": "data:image/webp;base6
 "use strict";
 /* ============================================================
    RULES  (no graphics in here, just the puzzle)
-   Lot is a W x H grid. Trucks are 2, 3 or 4 cells long.
-   dir: 0 up, 1 right, 2 down, 3 left
+   A truck is a box at (x, z) with a heading a: it drives toward (sin a, cos a).
+   +z is down the screen. A lane is 1 wide, and rigs are 2, 3 or 4 lanes long.
    ============================================================ */
 const COLOR_KEYS = ['red','orange','yellow','green','blue','purple','pink','white'];
 const CAP = {2:4, 3:6, 4:10};                 // crates each rig size hauls
-const DX = [0,1,0,-1], DZ = [-1,0,1,0];
+const LONG = {2:1.76, 3:2.76, 4:3.76};        // real length of each rig
+const LEVEL_MAKER = 2;                        // raise this when level layouts change: half-played levels from an older maker restart
 
 function makeRng(seed){
   let a = seed >>> 0;
@@ -151,85 +152,215 @@ function makeRng(seed){
   return r;
 }
 
-/* Difficulty curve: bigger lots, more colors, choppier crate line */
-function levelCfg(n){
-  const table = [ // W  H  colors holes docksUsed run
-    [4,4,2,.50,1,4],[5,5,2,.34,2,4],[6,5,3,.26,2,4],[6,6,3,.16,2,4],[7,7,4,.10,2,4],
-    [7,8,4,.08,3,4],[8,8,4,.07,3,4],[8,9,5,.06,3,4],[9,9,5,.05,3,4],[9,10,5,.05,3,3]];
-  if (n <= table.length) { const t = table[n-1]; return {W:t[0],H:t[1],nc:t[2],holes:t[3],docks:t[4],run:t[5]}; }
-  const hard = n % 5 === 0, breather = n % 5 === 1;
-  return { W: n < 14 ? 10 : 11, H: Math.min(13, 10 + Math.floor((n - 10) / 3)),
-    nc: Math.min(8, 5 + Math.floor((n - 8) / 4)) - (breather ? 1 : 0),
-    holes: .04, docks: hard && n >= 20 ? 4 : 3, run: hard ? 3 : 4 };
-}
-
-const cellsOf = t => { const v = t.dir % 2 === 0, out = []; for (let i = 0; i < t.len; i++) out.push(v ? [t.x, t.z + i] : [t.x + i, t.z]); return out; };
-
-/* What is in front of this truck? null = clear road out of the lot */
-function blockerOf(t, grid, W, H){
-  const c = cellsOf(t), nose = (t.dir === 0 || t.dir === 3) ? c[0] : c[c.length - 1];
-  let x = nose[0] + DX[t.dir], z = nose[1] + DZ[t.dir], free = 0;
-  while (x >= 0 && z >= 0 && x < W && z < H) {
-    const id = grid[z * W + x]; if (id >= 0) return { id, free };
-    x += DX[t.dir]; z += DZ[t.dir]; free++;
+/* ---------- boxes ---------- */
+const corners = (x, z, a, hl, hw) => { const s = Math.sin(a), c = Math.cos(a), out = []; for (const [l, w] of [[hl, hw], [hl, -hw], [-hl, -hw], [-hl, hw]]) out.push([x + s * l + c * w, z + c * l - s * w]); return out; };
+function touching(p, q){             // two boxes, given as corners
+  for (const P of [p, q]) for (let i = 0; i < 2; i++) {
+    const nx = P[i + 1][1] - P[i][1], nz = P[i][0] - P[i + 1][0]; let a0 = 1e9, a1 = -1e9, b0 = 1e9, b1 = -1e9;
+    for (const v of p) { const d = v[0] * nx + v[1] * nz; if (d < a0) a0 = d; if (d > a1) a1 = d; }
+    for (const v of q) { const d = v[0] * nx + v[1] * nz; if (d < b0) b0 = d; if (d > b1) b1 = d; }
+    if (a1 <= b0 + 1e-6 || b1 <= a0 + 1e-6) return false;
   }
-  return null;
+  return true;
 }
-function gridOf(trucks, W, H){
-  const g = new Int16Array(W * H).fill(-1);
-  for (const t of trucks) if (t.inLot) for (const [x, z] of cellsOf(t)) g[z * W + x] = t.id;
-  return g;
+/* how far truck t can roll toward heading a before its nose reaches truck o. null = o is not in the way */
+function reach(t, a, o){
+  const s = Math.sin(a), c = Math.cos(a), W = .36;       // a little slimmer than the truck, so a light scrape doesn't count
+  let P = corners(o.x, o.z, o.a, LONG[o.len] / 2, .40).map(([x, z]) => { const dx = x - t.x, dz = z - t.z; return [dx * s + dz * c, dx * c - dz * s]; });
+  for (const side of [1, -1]) { const out = []; for (let i = 0; i < P.length; i++) { const A = P[i], B = P[(i + 1) % P.length], da = W - side * A[1], db = W - side * B[1]; if (da >= 0) out.push(A); if ((da > 0 && db < 0) || (da < 0 && db > 0)) { const k = da / (da - db); out.push([A[0] + (B[0] - A[0]) * k, A[1] + (B[1] - A[1]) * k]); } } P = out; if (P.length < 2) return null; }
+  let lo = 1e9, hi = -1e9; for (const p of P) { if (p[0] < lo) lo = p[0]; if (p[0] > hi) hi = p[0]; }
+  return lo + hi <= 0 ? null : Math.max(0, lo - LONG[t.len] / 2);
+}
+/* the first truck still parked in front of this one, or null for a clear road out */
+function blockerOf(t, trucks){ for (const b of t.ahead) if (trucks[b.id].inLot) return b; return null; }
+
+/* ---------- laying out trucks: patterns ask for spots, and only spots that fit are used ---------- */
+function layout(r, W, H){
+  const hx = W / 2, hz = H / 2, list = [], TAU = Math.PI * 2;
+  const room = (x, z, a, len) => { const big = corners(x, z, a, LONG[len] / 2 + .07, .47), R = len / 2 + 2.6;
+    for (const p of corners(x, z, a, LONG[len] / 2, .42)) if (Math.abs(p[0]) > hx + .02 || Math.abs(p[1]) > hz + .02) return null;
+    for (const t of list) if (Math.abs(t.x - x) < R && Math.abs(t.z - z) < R && touching(big, t.big)) return null; return big; };
+  const add = (x, z, a, len) => { const big = room(x, z, a, len); if (!big) return null; const t = { x, z, a, len, big, mate: null }; list.push(t); return t; };
+  const fit = (x, z, a, lens) => { for (const l of lens) { const t = add(x, z, a, l); if (t) return t; } return null; };
+  /* the same truck on both sides of the middle line */
+  const pair = (x, z, a, len) => { if (Math.abs(x) < .03 && Math.abs(Math.sin(a)) < .02) return add(0, z, 0, len); const p = add(x, z, a, len); if (!p) return null; const q = add(-x, z, -a, len); if (!q) { list.pop(); return null; } p.mate = q; q.mate = p; return p; };
+  const pairFit = (x, z, a, lens) => { for (const l of lens) { const t = pair(x, z, a, l); if (t) return t; } return null; };
+  /* fill any shape with rows and columns of trucks. turn: angle of the rows. sym: mirror left to right. up: chance that a truck stands along the columns */
+  const fill = (inside, o = {}) => {
+    const { turn = 0, sym = false, up = .5, big = 1, ox = 0, oz = 0, lens = [4, 3] } = o, c = Math.cos(turn), s = Math.sin(turn), N = Math.ceil(Math.hypot(hx, hz)) + 1, open = new Set(), K = (i, j) => i * 100 + j;
+    const at = (i, j) => [ox + i * c + j * s, oz - i * s + j * c], ok = (i, j) => { const [x, z] = at(i + .5, j + .5); return Math.abs(x) < hx && Math.abs(z) < hz && (!sym || x < 0) && inside(x, z); };
+    const cells = []; for (let i = -N; i < N; i++) for (let j = -N; j < N; j++) if (ok(i, j)) { open.add(K(i, j)); cells.push([i, j]); }
+    const put = (i, j, v, len) => { for (let k = 0; k < len; k++) if (!open.has(v ? K(i, j + k) : K(i + k, j))) return false;
+      const [x, z] = v ? at(i + .5, j + len / 2) : at(i + len / 2, j + .5), a = turn + (v ? 0 : Math.PI / 2); if (sym && corners(x, z, a, LONG[len] / 2, .42).some(p => p[0] > -.03)) return false;
+      if (!(sym ? pair : add)(x, z, a, len)) return false; for (let k = 0; k < len; k++) open.delete(v ? K(i, j + k) : K(i + k, j)); return true; };
+    const stand = (i, j) => r() < (typeof up === 'function' ? up(...at(i + .5, j + .5)) : up), area = cells.length; if (!area) return;
+    for (const len of lens) { const want = Math.round(area * (len === 4 ? .30 : .36) * big / len); for (let k = 0, miss = 0; k < want && miss < 260;) { const [i, j] = r.pick(cells); if (put(i, j, stand(i, j), len)) k++; else miss++; } }
+    for (const [i, j] of r.shuffle(cells)) { const v = stand(i, j); put(i, j, v, 2) || put(i, j, !v, 2); }
+  };
+  /* trucks along a curve, nose to tail, or side by side across it (rib) */
+  const along = (pts, o = {}) => {
+    const { lens = [3, 2], rib = 0, sym = false, closed = false, gap = 0, start = 0, place } = o, S = [0]; for (let i = 1; i < pts.length; i++) S.push(S[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    const T = S[S.length - 1], at = d => { if (closed) d = ((d % T) + T) % T; d = Math.max(0, Math.min(T, d)); let i = 1; while (i < S.length - 1 && S[i] < d) i++; const k = (d - S[i - 1]) / Math.max(1e-9, S[i] - S[i - 1]); return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * k, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * k]; };
+    const put = place || (sym ? pairFit : fit);
+    if (rib) { const n = Math.floor((T + (closed ? 0 : .02)) / (1 + gap)) + (closed ? 0 : 1), st = T / (closed ? n : Math.max(1, n - 1)); for (let i = 0; i < n; i++) { const d = i * st + start, p = at(d), a = at(d - .1), b = at(d + .1); put(p[0], p[1], Math.atan2(b[0] - a[0], b[1] - a[1]) + Math.PI / 2, [].concat(rib)); } return; }
+    const seq = []; let used = 0; for (let miss = 0; miss < 4;) { const l = r.pick(lens); if (used + l + gap <= T + .06) { seq.push(l); used += l + gap; } else miss++; }
+    const spare = (T - used) / Math.max(1, closed ? seq.length : seq.length - 1); let d = seq.length === 1 && !closed ? (T - used) / 2 : 0; d += start;
+    for (const l of seq) { const m = d + (l + gap) / 2, a = at(m - l * .46), b = at(m + l * .46), p = at(m); put((a[0] + b[0]) / 2 * .5 + p[0] * .5, (a[1] + b[1]) / 2 * .5 + p[1] * .5, Math.atan2(b[0] - a[0], b[1] - a[1]), [l, 2]); d += l + gap + spare; }
+  };
+  const curve = (f, n = 80) => Array.from({ length: n + 1 }, (_, i) => f(i / n)), ring = (R, cx = 0, cz = 0, from = 0, to = TAU, sq = 1) => curve(k => { const a = from + (to - from) * k; return [cx + Math.sin(a) * R, cz - Math.cos(a) * R * sq]; }, 96);
+  /* a ring of trucks. spoke: pointing at the middle. otherwise driving around it */
+  const loop = (R, lens, spoke, o = {}) => { const { cx = 0, cz = 0, start = 0, every = 1.02, sq = 1 } = o; if (!spoke) return along(ring(R, cx, cz, 0, TAU, sq), { lens, closed: true, start }); const L = [].concat(lens)[0], n = o.n || Math.floor(TAU * (R - L / 2 + .12) / every); for (let i = 0; i < n; i++) { const a = (i + start) / n * TAU; fit(cx + Math.sin(a) * R, cz - Math.cos(a) * R * sq, Math.atan2(Math.sin(a), -Math.cos(a) * sq), [].concat(lens)); } };
+  const arms = (n, inside, o = {}) => { for (let i = 0; i < n; i++) { const a = (i + (o.start || 0)) / n * TAU, s = Math.sin(a), c = -Math.cos(a), t = Math.PI - a; fill((x, z) => { const u = x * s + z * c, v = x * c - z * s; return u > 0 && Math.abs(v) < u * Math.tan(Math.PI / n) + .15 && inside(u, v, i); }, { turn: t, up: .7, ...o }); } };
+  const tuck = (heading, inside, lens = [3, 2]) => { const P = []; for (let x = -hx + .4; x < hx; x += .36) for (let z = -hz + .4; z < hz; z += .36) if (inside(x, z)) P.push([x, z]); for (const [x, z] of r.shuffle(P)) fit(x, z, heading(x, z), lens); };
+  const round = (cx = 0, cz = 0) => (x, z) => Math.atan2(-(z - cz), x - cx) + 0, outward = (cx = 0, cz = 0) => (x, z) => Math.atan2(x - cx, z - cz);
+  return { r, W, H, hx, hz, list, add, fit, pair, pairFit, fill, along, curve, ring, loop, arms, tuck, round, outward, TAU };
+}
+const inPoly = (P, x, y) => { let c = false; for (let i = 0, j = P.length - 1; i < P.length; j = i++) if ((P[i][1] > y) !== (P[j][1] > y) && x < (P[j][0] - P[i][0]) * (y - P[i][1]) / (P[j][1] - P[i][1]) + P[i][0]) c = !c; return c; };
+const mirrorPoly = R => R.concat(R.slice().reverse().map(([x, y]) => [-x, y]));   // right half, top to bottom
+const oval = (x, y, cx, cy, rx, ry, tilt = 0) => { const c = Math.cos(tilt), s = Math.sin(tilt), a = (x - cx) * c + (y - cy) * s, b = -(x - cx) * s + (y - cy) * c; return (a / rx) ** 2 + (b / ry) ** 2 <= 1; };
+
+/* ---------- the patterns. Shapes use x and y from -1 to 1, with y down ---------- */
+const shape = (inside, o = {}) => K => K.fill((x, z) => inside(x / K.hx, z / K.hz, K), { sym: true, ...(typeof o === 'function' ? o(K) : o) });
+const poly = (P, o) => shape((x, y) => inPoly(P, x, y), o);
+/* big numbers and letters, one lane per stroke. Each piece is [column, row, length, standing?] on a small grid */
+const SEG = { 0: 'abcdef', 1: 'bc', 2: 'abged', 3: 'abgcd', 4: 'fgbc', 5: 'afgcd', 6: 'afgedc', 7: 'abc', 8: 'abcdefg', 9: 'abcdfg' };
+function digitCells(d){
+  const S = SEG[d], has = k => S.includes(k), out = [], col = (c, r0, r1) => { let n = r1 - r0 + 1; while (n > 1) { const l = n === 4 ? 4 : n === 5 ? 3 : n === 7 ? 4 : Math.min(3, n); out.push([c, r0, l, 1]); r0 += l; n -= l; } };
+  if (d === '1') { col(2, 0, 6); return out; }
+  if (has('a')) out.push([0, 0, 4, 0]); if (has('g')) out.push([0, 3, 4, 0]); if (has('d')) out.push([0, 6, 4, 0]);
+  const t = has('a') ? 1 : 0, b = has('d') ? 5 : 6, mid = has('g');
+  if (mid) { if (has('f')) col(0, t, 2); if (has('b')) col(3, t, 2); if (has('e')) col(0, 4, b); if (has('c')) col(3, 4, b); } else { if (has('f')) col(0, t, b); if (has('b')) col(3, t, b); }
+  return out;
+}
+const stamp = (K, cells, x0, z0) => { for (const [c, r, l, v] of cells) K.fit(x0 + (v ? c + .5 : c + l / 2), z0 + (v ? r + l / 2 : r + .5), v ? 0 : Math.PI / 2, [l, l - 1].filter(q => q > 1)); };
+const LETTER = { E: [[0, 0, 4, 1], [0, 4, 3, 1], [1, 0, 4, 0], [1, 3, 3, 0], [1, 6, 4, 0]], A: [[1, 0, 4, 0], [0, 1, 3, 1], [0, 4, 3, 1], [5, 1, 3, 1], [5, 4, 3, 1], [1, 3, 4, 0]], M: [[0, 0, 4, 1], [0, 4, 3, 1], [5, 0, 4, 1], [5, 4, 3, 1]] };
+const HEART = (x, y) => { x *= 1.18; y = -y * 1.12 + .18; return (x * x + y * y - 1) ** 3 - x * x * y * y * y <= 0; };
+const STAR = Array.from({ length: 10 }, (_, i) => { const a = i * Math.PI / 5, q = i % 2 ? .47 : 1.12; return [Math.sin(a) * q, -Math.cos(a) * q + .08]; });
+const PATTERNS = [
+  ['Full Lot', K => K.fill(() => true)],
+  ['Big Heart', shape(HEART)],
+  ['18 Wheeler Tire', K => { const R = K.hx - .5; K.loop(R, [3], false); K.loop(R - 2.05, [2], true, { n: Math.floor((R - 2.9) * 6.283 / 1.05) }); K.loop(R - 3.75, [2], false); if (R > 5.6) K.loop(1.0, [2], true, { n: 2, start: .5 }); }],
+  ['Pine Tree', poly(mirrorPoly([[0, -1.05], [.52, -.52], [.30, -.50], [.80, .06], [.46, .08], [1.05, .68], [.24, .68], [.24, 1.02]]), { up: .25 })],
+  ['Sunburst', K => { const plan = K.r.pick([[2, 3, 3], [3, 2, 3], [2, 2, 2, 3], [3, 4]]); let R = 1.15; for (const l of [...plan, 3, 3]) { if (R + l > K.hx + .3) break; K.loop(R + l / 2, [l], true); R += l + .1; } if (K.hx - R > .85) K.loop(R + .5, [3, 2], false); K.tuck(K.outward(), (x, z) => Math.hypot(x, z) < K.hx && Math.hypot(x, z) > 1, [2]); }],
+  ['Diamond', K => K.fill((x, z) => Math.abs(x) / K.hx + Math.abs(z) / K.hz < 1.08, { turn: Math.PI / 4 })],
+  ['Corgi Paw', shape((x, y) => oval(x, y, 0, .42, .60, .50) || oval(x, y, -.30, -.60, .25, .36, .1) || oval(x, y, .30, -.60, .25, .36, -.1) || oval(x, y, -.80, -.12, .22, .34, .35) || oval(x, y, .80, -.12, .22, .34, -.35))],
+  ['Herringbone', K => { const w = 2.02, q = Math.PI / 4; for (let k = 0; k < 4; k++) for (let z = -K.hz - 1; z < K.hz + 1; z += 1.42) { const x = -K.hx + 1.05 + k * w * 1.02; if (x > -.6) break; K.pairFit(x, z + (k % 2) * .7, k % 2 ? q : -q, [2]); } for (let z = -K.hz + 1; z < K.hz; z += 2.02) K.pairFit(0, z, 0, [2]); }],
+  ['Lone Star', K => { K.arms(5, (u, v) => { const R = K.hx * 1.16; return Math.abs(v) < (R - u) * .42 && u < R; }, { up: .75 }); K.tuck(K.outward(), (x, z) => Math.hypot(x, z) < K.hx * .5, [2]); }],
+  ['Bullseye', K => { let R = K.hx - .48; while (R > 1.5) { K.loop(R, R > 5 ? [3, 2, 3] : R > 3.4 ? [2, 3] : [2], false, { start: K.r() * 3 }); R -= 1.2; } K.fit(0, 0, 0, [2]); K.tuck(K.round(), (x, z) => Math.hypot(x, z) < K.hx - .4, [2]); }],
+  ['The Barn', poly(mirrorPoly([[0, -1.02], [.55, -.72], [1.02, -.2], [1.02, 1.02], [.22, 1.02], [.22, .30], [0, .30]]), { up: .6 })],
+  ['Big X', K => { K.arms(4, (u, v) => Math.abs(v) < 1.52, { start: .5, up: .72 }); for (const s of [-1, 1]) K.fill((x, z) => s * z > Math.abs(x) + 3.0 && s * z < K.hz, { up: .2 }); K.fill((x, z) => Math.abs(x) > Math.abs(z) + 3.0, { sym: true, up: .8 }); }],
+  ['Slant', K => { const t = K.r.pick([-1, 1]) * (.26 + K.r() * .3); K.fill((x, z) => { const c = Math.cos(t), s = Math.sin(t), u = x * c - z * s, v = x * s + z * c; return Math.abs(u) < K.hx * .80 && Math.abs(v) < K.hz * .80; }, { turn: t }); }],
+  ['Flower', K => { const n = K.r.pick([5, 6, 6]), R = K.hx * .60, q = K.hx * .40; K.arms(n, (u, v) => ((u - R) / q) ** 2 + (v / (q * .86)) ** 2 < 1.05, { up: .6 }); K.loop(1.2, [2], true, { n: 3 }); K.tuck(K.outward(), (x, z) => Math.hypot(x, z) < K.hx * .42, [2]); }],
+  ['Crown', poly(mirrorPoly([[0, -1.0], [.20, -.10], [.56, -.98], [.68, -.05], [1.04, -.80], [.95, .98]]), { up: .6 })],
+  ['Pinwheel', K => { const n = 4; for (let i = 0; i < n; i++) { const b = i * Math.PI / 2; for (let row = 0; row < 6; row++) { let d = .15 + row * .12; const off = .55 + row * 1.03; while (d < K.hx) { const l = K.r.pick([2, 3, 4, 3]), u = d + l / 2 - .5, x = Math.sin(b) * off + Math.cos(b) * u, z = -Math.cos(b) * off + Math.sin(b) * u; const t = Math.hypot(x, z) < K.hx * 1.02 && K.fit(x, z, b + Math.PI / 2 - b * 2, [l, 2]); if (!t) { d += .5; continue; } d += t.len + .02; } } } }],
+  ['Switchbacks', K => { const n = Math.floor(K.H / 3.0), h = K.H / n; for (let i = 0; i < n; i++) { const z0 = -K.hz + i * h, f = i % 2 ? 1 : -1; for (const o of [.62, 1.66]) K.along([[-f * (K.hx - .4), z0 + o], [f * (K.hx - .4), z0 + o + h - 2.2]], { lens: [3, 4, 2] }); K.fit(f * (K.hx - 1.0), z0 + h - .35, 0, [2]); } K.fill(() => true, { lens: [] }); }],
+  ['Smiley', shape((x, y) => x * x + y * y < 1.04 && !oval(Math.abs(x), y, .36, -.34, .15, .20) && !(oval(x, y, 0, .20, .60, .46) && !oval(x, y, 0, .04, .66, .42)))],
+  ['Chevrons', K => { const q = .62; for (let z = -K.hz - 3; z < K.hz + 4; z += 1.24) { let d = .62; while (d < K.hx * 1.3) { const l = K.r.pick([2, 3, 4]), u = d + l / 2 - .1; const t = K.pairFit(-u * Math.cos(q), z - u * Math.sin(q) + 1.2, Math.PI / 2 - q, [l, 3, 2]); d += t ? t.len : .6; } } }],
+  ['Rainbow', K => { const R0 = Math.min(K.hx, K.hz * 1.15) - .45, cz = K.hz * .62; for (let i = 0, R = R0; R > 1.3; R -= 1.12, i++) { const f = K.ring(R, 0, cz, -Math.PI * .5, Math.PI * .5, 1.22); K.along(f, { lens: [3, 2, 4] }); } for (let x = .55; x < K.hx; x += 1.04) K.pairFit(-x, cz + 1.55, 0, [2]); for (let x = 1.1; x < K.hx; x += 2.04) K.pairFit(-x, cz + 3.1, Math.PI / 2, [2]); }],
+  ['Checkerboard', K => { const s = 3, nx = Math.floor(K.W / s), nz = Math.floor(K.H / s), ox = -nx * s / 2, oz = -nz * s / 2; for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) for (let k = 0; k < 3; k++) { const up = (i + j) % 2, l = 3; if (up) K.fit(ox + i * s + k + .5, oz + j * s + 1.5, 0, [l]); else K.fit(ox + i * s + 1.5, oz + j * s + k + .5, Math.PI / 2, [l]); } }],
+  ['Butterfly', shape((x, y) => { x = Math.abs(x); return oval(x, y, .56, -.42, .46, .55, -.45) || oval(x, y, .46, .50, .36, .44, .4) || x < .09 && Math.abs(y) < .72; })],
+  ['Snowflake', K => { K.arms(6, (u, v) => Math.abs(v) < .52, { up: 1 }); const q = K.hx / 7; for (let i = 0; i < 6; i++) { const a = i / 6 * K.TAU, s = Math.sin(a), c = -Math.cos(a); for (const at of [2.6, 3.95, 5.3]) for (const m of [-1, 1]) { const b = a + m * Math.PI / 3; for (const l of [3, 2]) { const d = LONG[l] / 2 + .66; if (K.fit(s * at * q + Math.sin(b) * d, c * at * q - Math.cos(b) * d, Math.PI - b, [l])) break; } } } K.tuck((x, z) => { const a = Math.atan2(x, -z), k = Math.round(a / (K.TAU / 6)) * K.TAU / 6, m = a > k ? 1 : -1; return Math.PI - (k + m * Math.PI / 3); }, (x, z) => Math.hypot(x, z) < K.hx, [2]); }],
+  ["Emma's Glasses", K => { const R = K.hx * .49, x = K.hx * .50, z = K.hz * .1; for (const q of [R - .45, R - 1.52]) if (q > 1.3) K.along(K.ring(q, -x, z), { lens: q > 3.4 ? [2, 3] : [2], closed: true, sym: true }); K.pairFit(-x, z, .5, [2]); K.along([[-1.6, z - R * .55], [1.6, z - R * .55]], { lens: [2] }); for (const s of [-1, 1]) K.fill((a, b) => s * (b - z) > R + .12, { up: .1, sym: true }); }],
+  ['Hourglass', poly(mirrorPoly([[0, -1.02], [1.02, -1.02], [.98, -.72], [.16, -.02], [.98, .72], [1.02, 1.02]]), { up: .4 })],
+  ['Twister', K => { const turns = (K.hx - 1.2) / 1.26; K.along(K.curve(k => { const a = k * turns * K.TAU, R = 1.15 + k * (K.hx - 1.62); return [Math.sin(a) * R, -Math.cos(a) * R]; }, 300), { lens: [2, 2, 3] }); K.fit(0, 0, .4, [2]); K.tuck((x, z) => K.round()(x, z) + .12, (x, z) => Math.hypot(x, z) < K.hx - .5, [2]); }],
+  ['Highway Shield', poly(mirrorPoly([[0, -.92], [.34, -1.02], [.62, -.86], [.90, -1.0], [1.02, -.55], [.90, .20], [.62, .66], [0, 1.03]]))],
+  ['Four Corners', K => { const q = .3 + K.r() * .35; for (const [sx, sz] of [[-1, -1], [-1, 1]]) { const cx = sx * K.hx * .53, cz = sz * K.hz * .53, t = q * sz, c = Math.cos(t), s = Math.sin(t), R = K.hx * .37; K.fill((x, z) => { x -= cx; z -= cz; return Math.abs(x * c - z * s) < R && Math.abs(x * s + z * c) < R * 1.1; }, { turn: t, sym: true, ox: cx, oz: cz }); } K.along([[0, -K.hz + .2], [0, K.hz - .2]], { lens: [2, 3] }); K.pairFit(-1.6 - K.hx * .1, 0, Math.PI / 2, [3, 2]); K.pairFit(-K.hx + 1.6, 0, Math.PI / 2, [3, 2]); }],
+  ['Dog Bone', K => { const f = (x, y) => Math.abs(x) < .62 && Math.abs(y) < .24 || oval(Math.abs(x), Math.abs(y), .68, .27, .33, .33); K.fill((x, z) => { const q = -.62, c = Math.cos(q), s = Math.sin(q), u = x * c - z * s, v = x * s + z * c; return f(u / (K.hx * 1.22), v / (K.hx * 1.22)); }, { turn: -.62 }); }],
+  ['Scramble', K => { const any = () => K.r() * K.TAU, all = () => true; for (let i = 0; i < 90; i++) K.fit((K.r() - .5) * K.W, (K.r() - .5) * K.H, any(), [i < 22 ? 4 : 3]); K.tuck(any, all, [2]); K.tuck(any, all, [2]); }],
+  ['Picture Frame', K => { for (const i of [0, 1, 3, 4, 6]) { const x = K.hx - i * 1.02, z = K.hz - i * 1.02; if (x < 1.4 || z < 1.4) continue; const o = { lens: [3, 4, 2] }; K.along([[-x, -z + .5], [x - 1.02, -z + .5]], o); K.along([[x - .5, -z], [x - .5, z - 1.02]], o); K.along([[x, z - .5], [-x + 1.02, z - .5]], o); K.along([[-x + .5, z], [-x + .5, -z + 1.02]], o); } K.tuck(() => 0, (x, z) => Math.abs(x) < K.hx - 7.2 && Math.abs(z) < K.hz - 7.2, [2]); }],
+  ['Carrot', K => { K.fill((x, z) => { const y = z / K.hz; return y > -.44 && Math.abs(x / K.hx) < .82 * Math.pow(Math.max(0, (1.05 - y) / 1.49), .62); }, { sym: true, up: .2 }); for (const a of [0, .44, .88, 1.32]) { let d = .35; for (let i = 0; i < 3; i++) { const l = i ? 2 : 3, t = K.pairFit(-Math.sin(a) * (d + l / 2), -K.hz * .44 - .35 - Math.cos(a) * (d + l / 2), a, [l, 2]); if (!t) break; d += t.len + .05; } } }],
+  ['Crossroads', K => { const w = Math.min(2.6, K.hx * .36); K.fill((x, z) => Math.abs(x) < w || Math.abs(z) < w, { up: (x, z) => Math.abs(x) < w && Math.abs(z) > w ? .85 : Math.abs(z) < w && Math.abs(x) > w ? .15 : .5 }); for (const s of [-1, 1]) for (let i = 0; i < 4; i++) K.pairFit(-(w + .95 + i * 1.02) * 1.0, s * (w + .95 + i * 1.02), s * -Math.PI / 4 + Math.PI / 2 * (i % 2), [3, 2]); }],
+  ['Smooth Waves', K => { for (let z = -K.hz + 1.2; z < K.hz - .6; z += 1.24) K.along(K.curve(k => [-K.hx + .3 + k * (K.W - .6), z + Math.sin(k * K.TAU * 1.5) * .75]), { lens: [2, 3] }); }],
+  ['Corgi Face', shape((x, y) => { x = Math.abs(x); return (oval(x, y, 0, .28, .82, .72) || inPoly([[.30, -.36], [.62, -1.05], [.96, -.62], [.84, .10]], x, y)) && !oval(x, y, .36, .12, .13, .15) && !oval(x, y, 0, .46, .15, .11); })],
+  ['Figure Eight', K => { const R = K.hz * .5 + .08; for (const s of [-1, 1]) { const cz = s * (K.hz - R); K.loop(R - .5, R > 3.6 ? [2, 3, 2] : [2], false, { cz, start: s }); K.loop(R - 2.02, [2], true, { cz, n: Math.max(4, Math.floor((R - 2.85) * 6.283 / 1.02)) }); K.tuck(K.round(0, cz), (x, z) => Math.hypot(x, z - cz) < R - .6, [2]); } for (const m of [1]) K.fill((x, z) => Math.hypot(x, Math.abs(z) - (K.hz - R)) > R + .12 && Math.abs(x) > .6 && Math.abs(z) < K.hz * .62, { sym: true, up: .5 }); }],
+  ['Hex Nut', K => { const f = (x, y, k) => Math.max(Math.abs(y), Math.abs(x) * .866 + Math.abs(y) * .5) < k; const m = K.hx * 1.0; K.fill((x, z) => f(z / m, x / m, .90) && Math.hypot(x, z) > m * .34, { sym: true, up: .5 }); }],
+  ['Letter E', poly([[-.86, -1.02], [.86, -1.02], [.86, -.62], [-.30, -.62], [-.30, -.20], [.62, -.20], [.62, .20], [-.30, .20], [-.30, .62], [.86, .62], [.86, 1.02], [-.86, 1.02]], { sym: false })],
+  ['Night Moon', K => { const R = Math.min(K.hx, K.hz) - .47, cx = K.hx * .10; [[0, 2.25], [1.16, 1.98], [2.32, 1.66], [3.48, 1.2]].forEach(([d, w]) => { if (R - d > 2) K.along(K.ring(R - d, cx, 0, Math.PI * 1.5 - w, Math.PI * 1.5 + w), { lens: R - d > 4.5 ? [2, 3] : [2] }); }); for (const [x, z] of [[.42, -.16], [.80, .34]]) K.loop(1.02, [2], true, { cx: x * K.hx, cz: z * K.hz, n: 1 }); }],
+  ['Apple', shape((x, y) => (oval(Math.abs(x), y, .40, .22, .60, .74) && !oval(x, y, 0, -.56, .20, .16)) || inPoly([[.02, -.50], [.10, -1.05], [.62, -1.05], [.50, -.72]], x, y), { sym: false })],
+  ['Candy Stripes', K => { const t = K.r.pick([-1, 1]) * Math.PI / 4, c = Math.cos(t), s = Math.sin(t); for (let i = -11; i < 12; i++) { if (((i % 4) + 4) % 4 === 3) continue; const u = i * 1.03; let d = -11; while (d < 11) { const l = K.r.pick([2, 3, 4]), a = K.fit(u * c + (d + l / 2) * s, -u * s + (d + l / 2) * c, t, [l, 2]); d += a ? a.len + .02 : .35; } } }],
+  ['Big Rig', K => { const u = K.hx, w = K.hz, base = .30 * w; K.fill((x, z) => x < .26 * u && z > -.80 * w && z < base, { up: .2 }); K.fill((x, z) => x > .32 * u && z > -.52 * w && z < base && (x < .68 * u || z > -.12 * w), { up: .7 }); for (const x of [-.84, -.40, .52, .96]) for (const k of [0, 1]) K.fit(Math.min(x * u, u - .95), base + .62 + k * 1.02, Math.PI / 2, [2]); K.along([[-u, w - .5], [u, w - .5]], { lens: [3, 4, 2] }); }],
+  ['Peacock Fan', K => { const cz = K.hz - 1.1; for (let R = 2.3, i = 0; R < K.H; i++) { const l = i % 3 === 2 ? 2 : 3, n = Math.floor(Math.PI * (R - .1) / 1.05); for (let k = 0; k <= n; k++) { const a = -Math.PI / 2 + k / n * Math.PI; if (a > .001) break; K.pairFit(Math.sin(a) * (R + l / 2 - .5), cz - Math.cos(a) * (R + l / 2 - .5), Math.PI - a, [l, 2]); } R += l + .08; } K.fit(0, cz, Math.PI / 2, [3, 2]); }],
+  ['Mushroom', poly(mirrorPoly([[0, -1.03], [.55, -.86], [.92, -.44], [1.03, .06], [.96, .24], [.34, .24], [.42, 1.02]]), { up: .4 })],
+  ['Truck Stop', K => { let z = -K.hz; const g = [3, 1, 4, 1, 3, 1, 3, 2]; for (let i = 0; z < K.hz - .9; i++) { const l = Math.min(g[(i + K.r.int(1)) % g.length], Math.floor(K.hz - z + .01)); if (l === 1) K.along([[-K.hx + .1, z + .5], [K.hx - .1, z + .5]], { lens: [3, 4, 2] }); else for (let x = -K.hx + .5; x < K.hx; x += 1.02) K.fit(x, z + l / 2, 0, [l, l - 1]); z += l + .02; } }],
+  ["Emma's Boot", poly([[-.62, -1.02], [.22, -1.02], [.22, .02], [.82, .22], [1.02, .56], [1.02, 1.02], [.10, 1.02], [.02, .84], [-.20, .84], [-.26, 1.02], [-.74, 1.02], [-.70, .3]], { sym: false })],
+  ['Three Rings', K => { const R = K.hx * .49; const C = [[-K.hx + R, -K.hz + R], [K.hx - R, -K.hz + R], [0, K.hz - R]]; for (const [x, z] of C) { K.loop(R - .47, [2], false, { cx: x, cz: z, start: K.r() * 3 }); K.loop(R - 2.02 > 1 ? R - 2.02 : 1.0, [2], true, { cx: x, cz: z, n: R - 2.02 > 1.25 ? 4 : 2 }); } K.fill((x, z) => C.every(c => Math.hypot(x - c[0], z - c[1]) > R + .1), { sym: true, up: .7 }); }],
+  ['Melon Slice', K => { const cz = -K.hz * .62, sq = Math.min(1.35, K.hz * 1.6 / K.hx); K.along(K.ring(K.hx - .47, 0, cz, Math.PI * .5, Math.PI * 1.5, sq), { lens: [3, 2, 3] }); K.along(K.ring(K.hx - 1.62, 0, cz, Math.PI * .5, Math.PI * 1.5, sq), { lens: [2, 3] }); K.fill((x, z) => z > cz && Math.hypot(x, (z - cz) / sq) < K.hx - 2.2, { sym: true, up: .45 }); }],
+  ['Arrowhead', poly(mirrorPoly([[0, -1.03], [1.04, .10], [.44, .10], [.44, 1.02]]), { up: .55 })],
+  ['Vortex', K => { for (let R = K.hx - .9, i = 0; R > 1.6; R -= 1.95, i++) { const n = Math.floor(K.TAU * (R - .5) / 1.5); for (let k = 0; k < n; k++) { const a = (k + i * .3) / n * K.TAU; K.fit(Math.sin(a) * R, -Math.cos(a) * R, Math.PI - a + .82, [3, 2]); } } K.fit(0, 0, .5, [2]); for (const s of [-1, 1]) for (const q of [-1, 1]) { K.fit(s * (K.hx - .5), q * (K.hz - 1.1), 0, [2]); K.fit(s * (K.hx - 2.1), q * (K.hz - .5), Math.PI / 2, [2]); } }],
+  ['EMMA', K => { const x0 = -6.5, z0 = -7.2; stamp(K, LETTER.E, x0, z0); stamp(K, LETTER.A, x0 + 7, z0 + 7.4); for (const [x, z] of [[x0 + 7, z0], [x0, z0 + 7.4]]) { stamp(K, LETTER.M, x, z); K.fit(x + 1.92, z + 1.75, .52, [2]); K.fit(x + 4.08, z + 1.75, -.52, [2]); K.fit(x + 3, z + 3.75, 0, [2]); } }]
+];
+const NUMBER = n => K => { const s = String(n), w = s.length * 4 + (s.length - 1) * (s.length > 3 ? .3 : 1), z0 = -K.hz; [...s].forEach((d, i) => stamp(K, digitCells(d), -w / 2 + i * (4 + (s.length > 3 ? .3 : 1)), z0)); if (w < K.W - 3) for (const k of [0, 1]) K.along([[-K.hx + .5 + k * 1.02, z0], [-K.hx + .5 + k * 1.02, z0 + 7]], { lens: [3, 4, 2], sym: true }); K.fill((x, z) => z > z0 + 7.5, { sym: true }); };
+
+/* ---------- which level gets what ---------- */
+const SMALL = ['Full Lot', 'Slant', 'Diamond', 'Herringbone', 'Chevrons', 'Checkerboard', 'Truck Stop', 'Switchbacks', 'Candy Stripes', 'Crossroads', 'Pinwheel', 'Four Corners', 'Picture Frame', 'Hourglass', 'Big Heart', 'Arrowhead', 'Bullseye', 'Big X', 'Pine Tree', 'Smooth Waves'];   // still look right on a small lot
+const FLIP_Z = ['Peacock Fan', 'Rainbow', 'Chevrons', 'Arrowhead', 'Melon Slice'], FLIP_X = ['Apple', "Emma's Boot", 'Dog Bone', 'Night Moon', 'Big Rig'];
+/* Difficulty never stops creeping up, with an easier level after every hard one */
+function levelCfg(n){
+  if (n <= 4) { const t = [[4,4,2,.50,1,4],[5,5,2,.34,2,4],[6,5,3,.26,2,4],[6,6,3,.16,2,4]][n - 1]; return { W: t[0], H: t[1], nc: t[2], holes: t[3], docks: t[4], run: t[5] }; }
+  const r = makeRng(n * 6151 + 3), hard = n % 5 === 0, easy = n % 5 === 1, grow = [[8, 8], [12, 10], [20, 11], [36, 12]].find(g => n < g[0]) || [0, 13];
+  const W = Math.max(8, Math.min(14, grow[1] + (n >= 20 && r() < .3 ? 1 : 0) - (easy ? 1 : 0))), heat = Math.min(1, Math.max(0, n - 20) / 380);
+  return { W, H: Math.round(W * 1.06), nc: Math.max(4, Math.min(8, 4 + Math.floor((n - 5) / 5)) - (easy ? 1 : 0)), holes: n < 9 ? .06 : 0,
+    docks: n < 8 ? 2 : (hard && n >= 20) || (!easy && r() < heat * .45) ? 4 : 3, run: easy ? 4 : hard || r() < heat ? 3 : 4 };
+}
+/* patterns are dealt like a deck of cards: every one shows up before any comes back */
+const decks = {};
+function patternFor(n){
+  if (n === 18 || n % 50 === 0) return ['Level ' + n + '!', NUMBER(n)];
+  const size = PATTERNS.length, d = Math.floor((n - 5) / size), i = (n - 5) % size;
+  if (!decks[d]) { const r = makeRng(d * 9176 + 41), left = r.shuffle(PATTERNS.map((_, k) => k)), prev = d ? (patternFor(d * size + 4), decks[d - 1].slice(-12)) : [], out = [];
+    for (let k = 0; k < size; k++) { const W = levelCfg(5 + d * size + k).W; let j = left.findIndex(p => !(k < 12 && prev.includes(p)) && (W >= 11 || SMALL.includes(PATTERNS[p][0]))); if (j < 0) j = 0; out.push(left.splice(j, 1)[0]); }
+    decks[d] = out; }
+  return PATTERNS[decks[d][i]];
 }
 
 function makeLevel(n, tryNo = 0){
-  const cfg = levelCfg(n), { W, H } = cfg, r = makeRng(n * 7919 + 13 + tryNo * 104729);
-  /* 1. pack the lot with rigs, longest first */
-  const g = new Int16Array(W * H).fill(-1); let list = [];
-  const fits = (x, z, v, len) => { for (let i = 0; i < len; i++) { const a = v ? x : x + i, b = v ? z + i : z; if (a >= W || b >= H || g[b * W + a] >= 0) return false; } return true; };
-  const put = (x, z, v, len) => { const t = { len, x, z, dir: v ? 0 : 1 }; list.push(t); for (let i = 0; i < len; i++) g[(v ? z + i : z) * W + (v ? x : x + i)] = 1; };
-  const area = W * H, quota = { 4: Math.round(area * .30 / 4), 3: Math.round(area * .34 / 3) };
-  for (const len of [4, 3]) { if (n === 1 && len === 4) continue;
-    for (let k = 0, miss = 0; k < quota[len] && miss < 400;) { const v = r() < .5, x = r.int(W), z = r.int(H); if (fits(x, z, v, len)) { put(x, z, v, len); k++; } else miss++; } }
-  const spots = r.shuffle([...Array(area).keys()]);
-  for (const s of spots) { const x = s % W, z = s / W | 0; const v = r() < .5;
-    if (fits(x, z, v, 2)) put(x, z, v, 2); else if (fits(x, z, !v, 2)) put(x, z, !v, 2); }
-  /* 2. open a few gaps on easier levels */
-  r.shuffle(list);
-  let used = list.reduce((s, t) => s + t.len, 0);
-  while (list.length > 4 && (area - used) / area < cfg.holes) used -= list.pop().len;
-  list.forEach((t, i) => { t.id = i; t.cap = CAP[t.len]; t.inLot = true; });
-  /* 3. point every rig so the lot can always be emptied */
-  const full = gridOf(list, W, H), left = new Set(list);
-  const countAhead = (t, d) => { const o = t.dir; t.dir = d; const c = cellsOf(t), e = (d === 0 || d === 3) ? c[0] : c[c.length - 1]; t.dir = o;
-    let x = e[0] + DX[d], z = e[1] + DZ[d]; const s = new Set(); while (x >= 0 && z >= 0 && x < W && z < H) { const id = full[z * W + x]; if (id >= 0) s.add(id); x += DX[d]; z += DZ[d]; } return s.size; };
-  while (left.size) {
-    const gr = gridOf(list, W, H), can = [];
-    for (const t of left) { const ax = t.dir % 2, opts = [];
-      for (const d of [ax, ax + 2]) { const o = t.dir; t.dir = d; if (!blockerOf(t, gr, W, H)) opts.push([countAhead(t, d), d]); t.dir = o; }
-      if (opts.length) { opts.sort((a, b) => b[0] - a[0]); can.push([t, opts[0][1], opts[0][0]]); } }
-    const best = r() < .6 ? can.sort((a, b) => b[2] - a[2])[r.int(Math.min(3, can.length))] : r.pick(can);
-    best[0].dir = best[1]; best[0].inLot = false; left.delete(best[0]);
+  const cfg = levelCfg(n), [name, draw] = n <= 4 ? PATTERNS[0] : patternFor(n), floor = n < 8 ? 10 : n < 20 ? 16 : 24; let best = null;
+  for (let k = 0; k < 6; k++) {                       // nearly always right the first time
+    const r = makeRng(n * 7919 + 13 + tryNo * 104729 + k * 3571), big = n >= 1000 && n % 50 === 0 ? 17 : n === 18 ? 11 : n > 4 && n % 50 === 0 ? 14 : 0, W = big || Math.min(14, cfg.W + (k > 1 ? k - 1 : 0)), K = layout(r, W, big ? Math.round(W * (big > 14 ? .92 : 1.07)) : Math.round(cfg.H * W / cfg.W));
+    draw(K); let list = K.list;
+    if (cfg.holes) { let area = W * K.H, used = list.reduce((q, t) => q + t.len, 0); r.shuffle(list); if (n <= 4) while (list.length > 4 && (area - used) / area < cfg.holes) used -= list.pop().len; }
+    const gone = aim(list, r); list = list.filter(t => !t.cut); if (!best || (list.length - gone * 2) > best.score) best = { list, r, score: list.length - gone * 2 };
+    if (list.length >= floor && gone < 4) break;
   }
-  list.forEach(t => t.inLot = true);
-  /* 4. paint them */
-  let pal; do { pal = r.shuffle([0,1,2,3,4,5,6,7]).slice(0, cfg.nc); }
+  const { list, r } = best;
+  if (n > 4 && r() < .5) { const fz = FLIP_Z.includes(name), fx = FLIP_X.includes(name); if (fz || fx) for (const t of list) { if (fz) { t.z = -t.z; t.a = Math.PI - t.a; } if (fx) { t.x = -t.x; t.a = -t.a; } } }
+  /* snug the lot around the trucks: x is centered, z starts at 0 */
+  let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9; for (const t of list) for (const [x, z] of corners(t.x, t.z, t.a, LONG[t.len] / 2 + .08, .5)) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z); }
+  const mx = (x0 + x1) / 2, trucks = list.map((t, id) => ({ id, len: t.len, cap: CAP[t.len], x: t.x - mx, z: t.z - z0, a: Math.atan2(Math.sin(t.a), Math.cos(t.a)), mate: t.mate && !t.mate.cut ? t.mate : null, src: t, inLot: true, color: 0 }));
+  for (const t of trucks) { t.mate = t.mate ? trucks.find(o => o.src === t.mate) || null : null; }
+  for (const t of trucks) { t.ahead = []; for (const o of trucks) if (o !== t) { const f = reach(t, t.a, o); if (f !== null) t.ahead.push({ id: o.id, free: f }); } t.ahead.sort((a, b) => a.free - b.free); delete t.src; }
+  const L = { n, name, W: x1 - x0, H: z1 - z0, nc: cfg.nc, trucks };
+  paint(L, r, cfg); fillLine(L, r, cfg); return L;
+}
+/* point every truck so the lot can always be emptied. Trucks that could never leave are taken out; returns how many */
+function aim(list, r){
+  const N = list.length, see = list.map(t => [t.a, t.a + Math.PI].map(a => list.flatMap((o, j) => o !== t && reach(t, a, o) !== null ? [j] : []))), here = new Uint8Array(N).fill(1), idx = new Map(list.map((t, i) => [t, i])); let left = N, cut = 0;
+  const clear = (i, d) => see[i][d].every(j => !here[j]), go = (i, d) => { if (d) list[i].a += Math.PI; here[i] = 0; left--; };
+  while (left) {
+    const can = []; for (let i = 0; i < N; i++) if (here[i]) for (const d of [0, 1]) if (clear(i, d)) can.push([i, d, see[i][d].length]);
+    if (!can.length) { let w = -1, q = -1; for (let i = 0; i < N; i++) if (here[i]) { let c = 0; for (let j = 0; j < N; j++) if (here[j]) for (const d of [0, 1]) if (see[j][d].includes(i)) c++; if (c > q) { q = c; w = i; } } list[w].cut = true; here[w] = 0; left--; cut++; continue; }
+    /* favor directions with a lot in the way at the start: those make the puzzle */
+    const top = {}; for (const c of can) if (!top[c[0]] || c[2] > top[c[0]][2]) top[c[0]] = c; const opts = Object.values(top), p = r() < .6 ? opts.sort((a, b) => b[2] - a[2])[r.int(Math.min(3, opts.length))] : r.pick(opts);
+    go(p[0], p[1]); const m = list[p[0]].mate, j = m ? idx.get(m) : -1; if (j >= 0 && here[j]) { const d = Math.cos(m.a - (-list[p[0]].a)) > 0 ? 0 : 1; if (clear(j, d)) go(j, d); }
+  }
+  return cut;
+}
+function paint(L, r, cfg){
+  const T = L.trucks; let pal; do { pal = r.shuffle([0,1,2,3,4,5,6,7]).slice(0, cfg.nc); }
   while (cfg.nc <= 5 && ((pal.includes(0) && pal.includes(6)) || (pal.includes(0) && pal.includes(1)) || (pal.includes(4) && pal.includes(5) && cfg.nc < 5)));
-  const bag = r.shuffle(list.map((_, i) => pal[i % pal.length]));
-  list.forEach((t, i) => t.color = bag[i]);
-  /* 5. play the level once in secret and write the crate line from it, so a win always exists */
-  const queue = [], sol = []; let parked = [];
-  let lot = list.slice();
+  L.pal = pal; const units = T.filter(t => !t.mate || t.id < t.mate.id), look = L.n > 6 ? r() : 1, give = (t, c) => { t.color = c; if (t.mate) t.mate.color = c; };
+  if (look < .22) { const d = t => Math.hypot(t.x, t.z - L.H / 2); units.sort((a, b) => d(a) - d(b)).forEach((t, i) => give(t, pal[(Math.floor(i / units.length * pal.length * 1.5) + (r() < .18 ? 1 : 0)) % pal.length])); }   // bands of color
+  else { const bag = r.shuffle(units.map((_, i) => pal[i % pal.length])); units.forEach((t, i) => give(t, bag[i])); }
+}
+/* play the level once in secret and write the crate line from it, so a win always exists */
+function fillLine(L, r, cfg){
+  const T = L.trucks, queue = [], sol = []; let parked = [], lot = T.slice();
   while (lot.length || parked.length) {
-    while (lot.length && parked.length < cfg.docks && (parked.length === 0 || r() < .75)) {
-      const gr = gridOf(list, W, H), open = lot.filter(t => !blockerOf(t, gr, W, H));
-      const t = r.pick(open); t.inLot = false; lot = lot.filter(o => o !== t); parked.push({ id: t.id, color: t.color, room: t.cap }); sol.push([queue.length, t.id]);
-    }
-    const c = r.pick(parked).color; let run = 1 + r.int(cfg.run) + (n < 6 ? 1 : 0);
-    while (run-- > 0) { const p = parked.find(q => q.color === c && q.room > 0); if (!p) break;
-      queue.push(c); if (--p.room === 0) parked = parked.filter(q => q !== p); }
+    while (lot.length && parked.length < cfg.docks && (parked.length === 0 || r() < .75)) { const t = r.pick(lot.filter(t => !blockerOf(t, T))); t.inLot = false; lot = lot.filter(o => o !== t); parked.push({ id: t.id, color: t.color, room: t.cap }); sol.push([queue.length, t.id]); }
+    const c = r.pick(parked).color; let run = 1 + r.int(cfg.run) + (L.n < 6 ? 1 : 0);
+    while (run-- > 0) { const p = parked.find(q => q.color === c && q.room > 0); if (!p) break; queue.push(c); if (--p.room === 0) parked = parked.filter(q => q !== p); }
   }
-  list.forEach(t => t.inLot = true);
-  return { n, W, H, nc: cfg.nc, pal, trucks: list, queue, sol };
+  T.forEach(t => t.inLot = true); L.queue = queue; L.sol = sol;
 }
 /* ============================================================
    MODELS  (everything is built in code, no image files)
@@ -424,7 +555,7 @@ function buildProduce(){
 const ROAD_Z = -1.4, DOCK_TOP = -6.2, BELT_Z = -6.82, WALL_Z = -8.5, DOCK_PITCH = 1.3, NDOCK = 7, BELT_X0 = -4.45, DOOR_X = 4.25;
 const dockX = i => (i - (NDOCK - 1) / 2) * DOCK_PITCH;
 const cv = document.getElementById('cv');
-let renderer, scene, camera, sun, geo, crateGeo, prodGeo, paintMat, trimMat, prodMat, yard = null, fast = true;
+let renderer, scene, camera, sun, hemi, geo, crateGeo, prodGeo, paintMat, trimMat, prodMat, yard = null, fast = true;
 
 function initScene(){
   renderer = new THREE.WebGLRenderer({ canvas: cv, antialias: true, powerPreference: 'high-performance' });
@@ -436,7 +567,7 @@ function initScene(){
   const lamp = (w, h, x, y, z, k) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(k, k, k * .96), side: THREE.DoubleSide })); m.position.set(x, y, z); m.lookAt(0, 0, 0); env.add(m); };
   lamp(9, 5, -3, 9, -6, 7); lamp(3, 9, 9, 5, 2, 3); lamp(8, 2, 0, 6, 9, 2.5);
   const pm = new THREE.PMREMGenerator(renderer); scene.environment = pm.fromScene(env, .03).texture; pm.dispose();
-  scene.add(new THREE.HemisphereLight(0xEAF4FF, 0x9A8A70, 1.15));
+  hemi = new THREE.HemisphereLight(0xEAF4FF, 0x9A8A70, 1.15); scene.add(hemi);
   sun = new THREE.DirectionalLight(0xFFF3DC, 2.7); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -.0006; sun.shadow.normalBias = .025; sun.shadow.radius = 3;
   scene.add(sun, sun.target);
   const M = o => new THREE.MeshStandardMaterial(Object.assign({ vertexColors: true, roughness: .34, metalness: 0, envMapIntensity: .55 }, o));
@@ -455,21 +586,36 @@ function decal(w, h, draw, opts = {}){
 }
 const FONT = s => `900 ${s}px Overpass, "Arial Narrow", Arial, sans-serif`;
 
+/* ---------- places: a new one every 10 levels, then around again ---------- */
+const THEMES = [
+  { name: "Emma's Farm", sign: "EMMA'S PRODUCE", land: 0x7DB046, yard: 0x6A7179, road: 0x4A5058, apron: 0xB9BDB9, slab: 0x868D95, soil: 0x7A5432, crop: 'leafy', tint: [0x5FB23A, 0x3F8F3A, 0x9AC44B], tree: 'round', leaf: [0x3F9A35, 0x57B544], fruit: [0xE3242B, 0xFF7A14], wall: [0xB52A28, 0xA32322], ink: '#a3201f', roof: [0xC2CBD1, 0xA6B1B9], sky: 0xEAF4FF, floor: 0x9A8A70, amb: 1.15, sun: 0xFFF3DC, power: 2.7 },
+  { name: 'Autumn Orchard', sign: "EMMA'S ORCHARD", land: 0xC79B45, yard: 0x6E6C6E, road: 0x4B4A4E, apron: 0xC2B8A8, slab: 0x8B8988, soil: 0x6E4526, crop: 'pumpkin', tint: [0xF07C1C, 0xE5641A, 0xF59A2E], tree: 'round', leaf: [0xD9541E, 0xF0932B], fruit: [0xB81F1F, 0xFFC62E], wall: [0x8A4B23, 0x7B401C], ink: '#7a3a12', roof: [0x8E5B3B, 0x7A4B2F], sky: 0xFFF0DC, floor: 0xA07A50, amb: 1.12, sun: 0xFFE2B0, power: 2.75 },
+  { name: 'Snowy Depot', sign: "EMMA'S DEPOT", land: 0xE9F1F7, yard: 0x76808C, road: 0x4C5560, apron: 0xDDE6EC, slab: 0x8791A0, soil: 0xD3E0EA, crop: 'mound', tint: [0xFFFFFF, 0xF1F7FC, 0xDCE8F2], tree: 'pine', leaf: [0x2F7A57, 0x3C8F68], fruit: [0xFFFFFF, 0xFFFFFF], wall: [0x2D6CB3, 0x265E9E], ink: '#1f4f8a', roof: [0xF4F9FC, 0xDCE7EF], sky: 0xF0F7FF, floor: 0xB8C6D6, amb: 1.2, sun: 0xFFF6EA, power: 2.45 },
+  { name: 'Desert Truck Stop', sign: "EMMA'S TRUCK STOP", land: 0xE0AE66, yard: 0x7D7672, road: 0x55504F, apron: 0xD9C6A6, slab: 0x968F8A, soil: 0xCF9850, crop: 'mound', tint: [0xC98A4E, 0xB4763F, 0xD9A262], tree: 'cactus', leaf: [0x4E9A4A, 0x62AE58], fruit: [0xFF5FA2, 0xFFD23F], wall: [0x1E9A97, 0x19878A], ink: '#0e6f70', roof: [0xD8693E, 0xC05A33], sky: 0xFFF4E0, floor: 0xC08E58, amb: 1.15, sun: 0xFFEBC4, power: 2.9 },
+  { name: 'Blossom Market', sign: "EMMA'S MARKET", land: 0x8CC65A, yard: 0x6C727E, road: 0x4A4E5A, apron: 0xE3D9DC, slab: 0x8A8F9B, soil: 0x7F5A3C, crop: 'leafy', tint: [0xFF8DC0, 0xFFC2DC, 0x6CBB48], tree: 'round', leaf: [0xFF9CCB, 0xFFC4E0], fruit: [0xFFFFFF, 0xFFE27A], wall: [0xF6EDE8, 0xEBDFD9], ink: '#c2266e', roof: [0x5B6C8F, 0x4C5C7E], sky: 0xFFF2FA, floor: 0x9A9A78, amb: 1.18, sun: 0xFFF4E4, power: 2.6 },
+  { name: 'Beach Stand', sign: "EMMA'S BEACH STAND", land: 0xF3DDA2, yard: 0x7A7D80, road: 0x51555A, apron: 0xE9DDC0, slab: 0x92969A, soil: 0xE8CB88, crop: 'mound', tint: [0xFFF3D2, 0xF6A58A, 0xE9CF93], tree: 'palm', leaf: [0x2FA35A, 0x4CBF6C], fruit: [0x7A4A24, 0x7A4A24], wall: [0x2BB3C9, 0xF7FBFC], ink: '#0b7f95', roof: [0xF7F3E8, 0xE3DAC4], sky: 0xE8FAFF, floor: 0xCDB07C, amb: 1.2, sun: 0xFFF6DC, power: 2.8 },
+  { name: 'Sunset Yard', sign: "EMMA'S PRODUCE", land: 0xB98A4E, yard: 0x74686F, road: 0x4E454F, apron: 0xCDB3A2, slab: 0x8F838A, soil: 0x6F4636, crop: 'leafy', tint: [0xC2A23A, 0x93933C, 0xDDB24A], tree: 'round', leaf: [0x7E8A33, 0xA6A33E], fruit: [0xE3242B, 0xFF7A14], wall: [0x9E2F3F, 0x8B2636], ink: '#8b2636', roof: [0xB99AA0, 0xA0838B], sky: 0xFFD9C2, floor: 0x9A6A62, amb: 1.12, sun: 0xFFB871, power: 3.0 },
+  { name: 'Night Shift', sign: "EMMA'S ALL NIGHT", land: 0x2F5A3E, yard: 0x474F5E, road: 0x2E343F, apron: 0x7F8795, slab: 0x5E6778, soil: 0x46362F, crop: 'leafy', tint: [0x3D7A45, 0x2F6640, 0x5A8E52], tree: 'pine', leaf: [0x25573F, 0x2F6A4B], fruit: [0xFFE27A, 0xFF9A3D], wall: [0x5A2A55, 0x4D2349], ink: '#5a2a55', roof: [0x6C7690, 0x59627A], sky: 0xC9D8FF, floor: 0x5A6488, amb: 1.3, sun: 0xDCE6FF, power: 2.15 }
+];
+const themeFor = n => THEMES[Math.floor((Math.max(1, n) - 1) / 10) % THEMES.length];
+
 /* ---------- everything that does not move, rebuilt when the lot size changes ---------- */
 function buildYard(L){
   if (yard) { scene.remove(yard); yard.traverse(o => { if (o.isMesh) { o.geometry.dispose(); if (o.material.map) { o.material.map.dispose(); o.material.dispose(); } } }); }
   yard = new THREE.Group(); scene.add(yard);
-  const hw = L.W / 2, H = L.H, edge = Math.max(hw + 1.3, 5.75), flat = new GB(), solid = new GB(), r = makeRng(5);
+  const hw = L.W / 2, H = L.H, edge = Math.max(hw + 1.3, 5.75), flat = new GB(), solid = new GB(), r = makeRng(5), P = themeFor(S.level);
+  scene.background.copy(col(P.land)); hemi.color.copy(col(P.sky)); hemi.groundColor.copy(col(P.floor)); hemi.intensity = P.amb; sun.color.copy(col(P.sun)); sun.intensity = P.power;
   const pad = (x0, x1, z0, z1, y, c) => flat.box(x1 - x0, .02, z1 - z0, (x0 + x1) / 2, y - .01, (z0 + z1) / 2, c);
   // ground
-  pad(-70, 70, -60, 70, -.03, 0x7DB046);
-  pad(-edge, edge, WALL_Z - 6, H + 1.6, 0, 0x6A7179);
-  pad(-70, 70, -2.3, -.5, .004, 0x4A5058);
-  pad(-edge, edge, WALL_Z - .2, DOCK_TOP + .05, .006, 0xB9BDB9);
-  for (let i = -5; i < 6; i++) pad(i * 1.5 - .012, i * 1.5 + .012, WALL_Z, BELT_Z - .5, .008, 0x9BA09D);
-  // lot slab with worn stall ticks
-  pad(-hw - .12, hw + .12, -.12, H + .12, .006, 0x868D95);
-  for (let x = 0; x <= L.W; x++) for (let z = 0; z <= H; z++) { pad(x - hw - .1, x - hw + .1, z - .014, z + .014, .009, 0xA3A9AF); pad(x - hw - .014, x - hw + .014, z - .1, z + .1, .009, 0xA3A9AF); }
+  pad(-70, 70, -60, 70, -.03, P.land);
+  pad(-edge, edge, WALL_Z - 6, H + 1.6, 0, P.yard);
+  pad(-70, 70, -2.3, -.5, .004, P.road);
+  pad(-edge, edge, WALL_Z - .2, DOCK_TOP + .05, .006, P.apron);
+  for (let i = -5; i < 6; i++) pad(i * 1.5 - .012, i * 1.5 + .012, WALL_Z, BELT_Z - .5, .008, col(P.apron).multiplyScalar(.78));
+  // lot slab with a painted edge
+  pad(-hw - .16, hw + .16, -.16, H + .16, .006, P.slab); const edgeInk = col(P.slab).lerp(col(0xFFFFFF), .45);
+  for (const q of [-1, 1]) pad(q * (hw + .1) - .025, q * (hw + .1) + .025, -.1, H + .1, .009, edgeInk);
+  for (const z of [-.1, H + .1]) pad(-hw - .1, hw + .1, z - .025, z + .025, .009, edgeInk);
   // road paint
   for (const s of [-1, 1]) pad(-70, 70, ROAD_Z + s * .045 - .018, ROAD_Z + s * .045 + .018, .012, 0xF2B71B);
   for (const s of [-1, 1]) pad(-70, 70, ROAD_Z + s * .82 - .02, ROAD_Z + s * .82 + .02, .012, 0xE8EBED);
@@ -479,21 +625,24 @@ function buildYard(L){
   // curb and crop rows
   for (const s of [-1, 1]) solid.rbox(.22, .16, H + 1.6 + .5, .05, s * (edge + .1), .05, (H + 1.1) / 2 - 0, 0xC9CDC9);
   solid.rbox(edge * 2 + .42, .16, .22, .05, 0, .05, H + 1.7, 0xC9CDC9);
-  for (let i = 0; i < 9; i++) pad(-22, 22, H + 2.4 + i * .95, H + 2.95 + i * .95, -.012, 0x7A5432);
-  for (const s of [-1, 1]) for (let i = 0; i < 12; i++) { const x = s * (edge + 1.1 + i * .95); pad(x - .27, x + .27, 0, H + 1.7, -.012, 0x7A5432); }
-  buildPackhouse(solid, edge);
+  for (let i = 0; i < 9; i++) pad(-22, 22, H + 2.4 + i * .95, H + 2.95 + i * .95, -.012, P.soil);
+  for (const s of [-1, 1]) for (let i = 0; i < 12; i++) { const x = s * (edge + 1.1 + i * .95); pad(x - .27, x + .27, 0, H + 1.7, -.012, P.soil); }
+  buildPackhouse(solid, edge, P);
   const add = (g, m, cast) => { const o = new THREE.Mesh(g, m); o.receiveShadow = true; o.castShadow = cast; yard.add(o); return o; };
   add(flat.build(), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .95, envMapIntensity: .35 }), false);
   add(solid.build(), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .62, envMapIntensity: .45 }), true);
   // vegetables growing around the yard
   const wide = innerWidth / innerHeight > .8 ? 21 : 8.5, spots = []; for (let i = 0; i < 9; i++) for (let x = -wide; x < wide; x += .7) spots.push([x + r() * .12, H + 2.67 + i * .95, i % 3]);
   for (const s of [-1, 1]) for (let i = 0; i < (wide > 9 ? 12 : 2); i++) for (let z = .4; z < H + 1.4; z += .7) spots.push([s * (edge + 1.1 + i * .95), z + r() * .12, i % 3]);
-  const leaf = new GB(); const lump = new THREE.SphereGeometry(1, 7, 5); for (let k = 0; k < 6; k++) { const a = k * 1.047; leaf.at(lump, k % 2 ? .74 : .98, Math.cos(a) * .15, .09, Math.sin(a) * .15, .5 * Math.sin(a), 0, -.5 * Math.cos(a), .15, .07, .13); } leaf.at(lump, 1.2, 0, .16, 0, 0, 0, 0, .13, .1, .13);
-  const crops = new THREE.InstancedMesh(leaf.build(), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .8 }), spots.length), m = new THREE.Matrix4(), q = new THREE.Quaternion(), tint = [col(0x5FB23A), col(0x3F8F3A), col(0x9AC44B)];
+  const leaf = new GB(), lump = new THREE.SphereGeometry(1, 7, 5);
+  if (P.crop === 'leafy') { for (let k = 0; k < 6; k++) { const a = k * 1.047; leaf.at(lump, k % 2 ? .74 : .98, Math.cos(a) * .15, .09, Math.sin(a) * .15, .5 * Math.sin(a), 0, -.5 * Math.cos(a), .15, .07, .13); } leaf.at(lump, 1.2, 0, .16, 0, 0, 0, 0, .13, .1, .13); }
+  else if (P.crop === 'pumpkin') { for (let k = 0; k < 6; k++) { const a = k * 1.047; leaf.at(lump, k % 2 ? .86 : 1.04, Math.cos(a) * .09, .14, Math.sin(a) * .09, 0, 0, 0, .12, .14, .12); } leaf.cyl(.03, .12, 0, .3, 0, .22); }
+  else { leaf.at(lump, 1, 0, .02, 0, 0, 0, 0, .26, .15, .22); leaf.at(lump, .9, .17, .01, .1, 0, 0, 0, .14, .1, .13); }
+  const crops = new THREE.InstancedMesh(leaf.build(), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .8 }), spots.length), m = new THREE.Matrix4(), q = new THREE.Quaternion(), tint = P.tint.map(col);
   spots.forEach((s, i) => { const k = .85 + r() * .4; m.compose(new THREE.Vector3(s[0], 0, s[1]), q.setFromEuler(new THREE.Euler(0, r() * 6, 0)), new THREE.Vector3(k, k, k)); crops.setMatrixAt(i, m); crops.setColorAt(i, tint[s[2]]); });
   crops.receiveShadow = true; crops.frustumCulled = false; yard.add(crops);
   // building sign
-  const s = decal(5.6, 1.02, (x, w, h) => { x.fillStyle = '#fff8e6'; x.beginPath(); x.roundRect(0, 0, w, h, .16); x.fill(); x.lineWidth = .05; x.strokeStyle = '#a3201f'; x.beginPath(); x.roundRect(.08, .08, w - .16, h - .16, .1); x.stroke(); x.fillStyle = '#a3201f'; x.font = FONT(.62); x.fillText("EMMA'S PRODUCE", w / 2, h / 2 + .06, w - .4); }, { up: true, lit: true, solid: false });
+  const s = decal(5.6, 1.02, (x, w, h) => { x.fillStyle = '#fff8e6'; x.beginPath(); x.roundRect(0, 0, w, h, .16); x.fill(); x.lineWidth = .05; x.strokeStyle = P.ink; x.beginPath(); x.roundRect(.08, .08, w - .16, h - .16, .1); x.stroke(); x.fillStyle = P.ink; x.font = FONT(.62); x.fillText(P.sign, w / 2, h / 2 + .06, w - .4); }, { up: true, lit: true, solid: false });
   s.position.set(-1.15, 1.12, WALL_Z + .07); yard.add(s);
   // sun covers just the play area
   const cz = (H - 8) / 2, R = Math.max(edge + 1.5, (H + 13) / 2);
@@ -502,20 +651,25 @@ function buildYard(L){
   buildDockSigns(); fitCamera(); fast = true;
 }
 
-function buildPackhouse(g, edge){
+function buildPackhouse(g, edge, P){
   const w = 11.5, z = WALL_Z, wall = 1.95;
   // board and batten front, with the crate door on the right
-  for (let i = 0; i < 46; i++) { const x = -w / 2 + (i + .5) * w / 46; if (Math.abs(x - DOOR_X) < .62) continue; g.box(w / 46, wall, .12, x, wall / 2, z, i % 2 ? 0xB52A28 : 0xA32322); }
-  g.box(1.3, .72, .12, DOOR_X, wall - .3, z, 0xA32322); g.box(1.2, 1.3, .05, DOOR_X, .65, z - 1.2, 0x16181B); g.box(1.2, .02, 1.3, DOOR_X, .02, z - .6, 0x24282C);
+  for (let i = 0; i < 46; i++) { const x = -w / 2 + (i + .5) * w / 46; if (Math.abs(x - DOOR_X) < .62) continue; g.box(w / 46, wall, .12, x, wall / 2, z, P.wall[i % 2]); }
+  g.box(1.3, .72, .12, DOOR_X, wall - .3, z, P.wall[1]); g.box(1.2, 1.3, .05, DOOR_X, .65, z - 1.2, 0x16181B); g.box(1.2, .02, 1.3, DOOR_X, .02, z - .6, 0x24282C);
   for (const s of [-1, 1]) { g.box(.05, 1.3, 1.2, DOOR_X + s * .62, .65, z - .6, 0x33383D); g.box(.11, 1.32, .2, DOOR_X + s * .66, .66, z + .02, 0xFFF6E2); g.box(.16, wall + .02, .16, s * w / 2, wall / 2, z, 0xFFF6E2); }
   g.box(1.46, .13, .2, DOOR_X, 1.33, z + .02, 0xFFF6E2);
   for (let i = 0; i < 6; i++) g.box(.24, .045, .62, DOOR_X - .6 + i * .24, 1.5 - .02, z + .3, i % 2 ? 0xFFF6E2 : 0x0B6B3A, .38);
   g.box(w + .1, .14, .2, 0, wall, z + .03, 0xFFF6E2);
   // metal roof
-  g.box(w + .5, .1, 9, 0, wall + 1.02, z - 4.2, 0xC2CBD1, .22); for (let i = 0; i < 40; i++) g.box(.05, .07, 9, -w / 2 - .1 + i * (w + .2) / 39, wall + 1.09, z - 4.2, 0xA6B1B9, .22);
+  g.box(w + .5, .1, 9, 0, wall + 1.02, z - 4.2, P.roof[0], .22); for (let i = 0; i < 40; i++) g.box(.05, .07, 9, -w / 2 - .1 + i * (w + .2) / 39, wall + 1.09, z - 4.2, P.roof[1], .22);
   for (const x of [-3.4, 0, 3.4]) { g.box(1.5, .1, 1.3, x, wall + .86, z - 2.7, 0xFFFFFF, .22); g.box(1.32, .12, 1.12, x, wall + .88, z - 2.7, 0x8FC4E6, .22); }
   // silo and trees either side
-  const tree = (x, zz, k) => { g.cyl(.12 * k, .8 * k, x, .4 * k, zz, 0x7A5432); g.at(new THREE.IcosahedronGeometry(1, 2), 0x3F9A35, x, 1.25 * k, zz, 0, 0, 0, .75 * k, .7 * k, .75 * k); g.at(new THREE.IcosahedronGeometry(1, 2), 0x57B544, x - .2 * k, 1.65 * k, zz + .1, 0, 0, 0, .5 * k); for (let i = 0; i < 9; i++) { const a = i * 2.4; g.dot(.09 * k, x + Math.cos(a) * .62 * k, (1.1 + (i % 4) * .2) * k, zz + Math.abs(Math.sin(a)) * .62 * k, i % 2 ? 0xE3242B : 0xFF7A14); } };
+  const ico = new THREE.IcosahedronGeometry(1, 2), [L1, L2] = P.leaf, tree = {
+    round(x, zz, k){ g.cyl(.12 * k, .8 * k, x, .4 * k, zz, 0x7A5432); g.at(ico, L1, x, 1.25 * k, zz, 0, 0, 0, .75 * k, .7 * k, .75 * k); g.at(ico, L2, x - .2 * k, 1.65 * k, zz + .1, 0, 0, 0, .5 * k); for (let i = 0; i < 9; i++) { const a = i * 2.4; g.dot(.09 * k, x + Math.cos(a) * .62 * k, (1.1 + (i % 4) * .2) * k, zz + Math.abs(Math.sin(a)) * .62 * k, P.fruit[i % 2]); } },
+    pine(x, zz, k){ g.cyl(.11 * k, .6 * k, x, .3 * k, zz, 0x6B4A2E); const c = new THREE.ConeGeometry(1, 1, 14); for (let i = 0; i < 3; i++) { const w = (.85 - i * .22) * k, y = (.85 + i * .55) * k; g.at(c, i % 2 ? L2 : L1, x, y, zz, 0, 0, 0, w, .95 * k, w); if (P.crop === 'mound') g.at(c, 0xFFFFFF, x, y + .27 * k, zz, 0, 0, 0, w * .5, .45 * k, w * .5); } },
+    cactus(x, zz, k){ const c = (r, h, X, y, Z, q) => { g.cyl(r, h, X, y, Z, q); g.ball(r, X, y + h / 2, Z, q); }; c(.2 * k, 1.7 * k, x, .85 * k, zz, L1); for (const m of [-1, 1]) { const y = (m > 0 ? .85 : .6) * k; g.at(UCYL, L1, x + m * .3 * k, y, zz, 0, 0, Math.PI / 2, .12 * k, .4 * k, .12 * k); g.ball(.12 * k, x + m * .48 * k, y, zz, L2); c(.12 * k, .5 * k, x + m * .48 * k, y + .25 * k, zz, L2); } g.dot(.1 * k, x, 1.95 * k, zz, P.fruit[0]); g.dot(.07 * k, x + .48 * k, 1.48 * k, zz, P.fruit[1]); },
+    palm(x, zz, k){ for (let i = 0; i < 6; i++) g.cyl((.13 - i * .008) * k, .36 * k, x + i * i * .018 * k, (.17 + i * .32) * k, zz, i % 2 ? 0xA9793F : 0x946733, 0, 0, -.1 - i * .03); const tx = x + .5 * k, ty = 2.0 * k; for (let i = 0; i < 8; i++) { const a = i * .785 + .2; for (let j = 0; j < 3; j++) { const d = (.28 + j * .33) * k; g.at(USPH, i % 2 ? L1 : L2, tx + Math.cos(a) * d, ty + (.12 - j * j * .13) * k, zz + Math.sin(a) * d, 0, -a, -.1 - j * .38, .24 * k, .035 * k, (.13 - j * .025) * k); } } for (let i = 0; i < 3; i++) g.ball(.1 * k, tx + Math.cos(i * 2.1) * .13 * k, ty - .08 * k, zz + Math.sin(i * 2.1) * .13 * k, P.fruit[0]); }
+  }[P.tree];
   tree(-edge - 1.1, WALL_Z + 1.2, 1); tree(edge + 1.1, WALL_Z + 1, 1.1); tree(-edge - 2.6, WALL_Z - 1, 1.3); tree(edge + 2.9, WALL_Z - .8, 1.2); tree(-edge - 1.6, -4, 1.1); tree(edge + 1.5, -4.2, 1); tree(edge + 3.6, -5, 1.3); tree(-edge - 3.8, -4.8, 1.2);
   g.cyl(1.15, 3.6, -edge - 4.6, 1.8, WALL_Z - 1.2, 0xD5DBDF); g.at(USPH, 0xB9C3C9, -edge - 4.6, 3.6, WALL_Z - 1.2, 0, 0, 0, 1.15, .7, 1.15);
   // belt frame
@@ -579,7 +733,8 @@ class Path {
   constructor(pts, r){
     const raw = [pts[0]], n = pts.length;
     for (let i = 1; i < n - 1; i++) {
-      const [ax, az] = pts[i - 1], [bx, bz] = pts[i], [cx, cz] = pts[i + 1], la = Math.hypot(bx - ax, bz - az), lc = Math.hypot(cx - bx, cz - bz), k = Math.min(r, la * .5, lc * .5);
+      const [ax, az] = pts[i - 1], [bx, bz] = pts[i], [cx, cz] = pts[i + 1], la = Math.hypot(bx - ax, bz - az), lc = Math.hypot(cx - bx, cz - bz);
+      const bend = Math.acos(Math.max(-1, Math.min(1, ((ax - bx) * (cx - bx) + (az - bz) * (cz - bz)) / Math.max(1e-6, la * lc)))), k = Math.min(r / Math.max(.2, Math.tan(bend / 2)), 1.5 * r + .1, la * .5, lc * .5);   // sharper corners start turning sooner
       const p = [bx + (ax - bx) / la * k, bz + (az - bz) / la * k], q = [bx + (cx - bx) / lc * k, bz + (cz - bz) / lc * k];
       const o = [p[0] + q[0] - bx, p[1] + q[1] - bz];
       for (let j = 0; j <= 12; j++) { const a = j / 12 * Math.PI / 2, u = [p[0] - o[0], p[1] - o[1]], w = [q[0] - o[0], q[1] - o[1]]; raw.push([o[0] + u[0] * Math.cos(a) + w[0] * Math.sin(a), o[1] + u[1] * Math.cos(a) + w[1] * Math.sin(a)]); }
@@ -714,7 +869,7 @@ function cleanSave(o){
 function takeSave(o){ const c = cleanSave(o); if (c) Object.assign(S, c); return !!c; }
 function save(run = true){
   if (frozen) return;
-  if (run && G.L && !G.over) S.run = { n: S.level, colors: G.L.trucks.map(t => t.color).join(''), out: G.L.trucks.filter(t => !t.inLot).map(t => t.id), q: G.q.map(o => o.c).join(''),
+  if (run && G.L && !G.over) S.run = { g: LEVEL_MAKER, n: S.level, colors: G.L.trucks.map(t => t.color).join(''), out: G.L.trucks.filter(t => !t.inLot).map(t => t.id), q: G.q.map(o => o.c).join(''),
     docks: G.docks.map(d => d.open ? (d.truck ? [d.truck.id, d.truck.load] : 0) : -1) };
   if (G.over) S.run = null;
   try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
@@ -779,16 +934,16 @@ const pay = (n, x, y, z) => { S.coins += n; hud(); if (x !== undefined) pop(x, y
 const beltPath = new Path([[DOOR_X, WALL_Z - 1.15], [DOOR_X, BELT_Z], [BELT_X0, BELT_Z]], .5), GAP = .64;
 const newCrate = c => ({ c, k: Math.random() < .5 ? 0 : 1, d: -9, hop: null });
 function restPose(t){
-  const v = t.dir % 2 === 0, cx = -G.L.W / 2 + t.x + (v ? .5 : t.len / 2), cz = t.z + (v ? t.len / 2 : .5), L = RIG[t.len].total, dx = DX[t.dir], dz = DZ[t.dir];
-  t.tail = [cx - dx * L / 2, cz - dz * L / 2]; t.line = new Path([t.tail, [t.tail[0] + dx * 40, t.tail[1] + dz * 40]], 0); poseOnPath(t, t.line, L); t.y = 0; t.swing = (makeRng(t.id * 31 + S.level)() - .5) * .045;
+  const L = RIG[t.len].total, dx = Math.sin(t.a), dz = Math.cos(t.a);
+  t.tail = [t.x - dx * L / 2, t.z - dz * L / 2]; t.line = new Path([t.tail, [t.tail[0] + dx * 40, t.tail[1] + dz * 40]], 0); poseOnPath(t, t.line, L); t.y = 0; t.swing = (makeRng(t.id * 31 + S.level)() - .5) * .03;
 }
 function loadLevel(n, run){
   tw.length = 0; puffs.length = 0; conf.length = 0; G.flights = []; G.lifting = 0; G.mode = null; G.over = false; G.jamSig = ''; G.order = 0; G.idle = 0; heli.visible = false; hush();
   document.querySelectorAll('.pop').forEach(e => e.remove());
-  const L = makeLevel(n), T = L.trucks; G.L = L; const ok = run && run.n === n && typeof run.q === 'string' && run.colors && run.colors.length === T.length && Array.isArray(run.docks);
+  const L = makeLevel(n), T = L.trucks; G.L = L; const ok = run && run.g === LEVEL_MAKER && run.n === n && typeof run.q === 'string' && run.colors && run.colors.length === T.length && Array.isArray(run.docks);
   T.forEach(t => Object.assign(t, { cover: 1, load: 0, land: 0, crates: [], y: 0, gone: false, state: 'lot', k: 1 }));
   G.docks = Array.from({ length: NDOCK }, (_, i) => ({ open: i < 4, truck: null }));
-  let qs = L.queue;
+  let qs = L.queue; if (!ok) S.run = null;
   if (ok) { T.forEach((t, i) => t.color = +run.colors[i]); qs = [...run.q].map(Number); run.out.forEach(id => { if (T[id]) { T[id].inLot = false; T[id].gone = true; T[id].state = 'gone'; } }); }
   buildRigs(T); T.forEach(restPose);
   if (ok) run.docks.forEach((d, i) => { if (!G.docks[i]) return; G.docks[i].open = d !== -1; if (Array.isArray(d) && T[d[0]] && d[1] < T[d[0]].cap) { const t = T[d[0]]; t.gone = false; t.inLot = false; t.dock = i; t.order = ++G.order; G.docks[i].truck = t; t.state = 'docked'; t.load = t.land = d[1]; for (let k = 0; k < d[1]; k++) t.crates[k] = { c: t.color, k: k & 1 }; t.cover = 0; poseOnPath(t, dockPath(i, -1), RIG[t.len].total); } });
@@ -800,10 +955,12 @@ function loadLevel(n, run){
 const dockPath = (i, h) => new Path([[dockX(i), DOCK_TOP + .12], [dockX(i), ROAD_Z], [dockX(i) + h * 34, ROAD_Z]], .95);
 function smokeFrom(t, dt, k = 1){ t.sm = (t.sm || 0) + dt; if (t.sm < .022) return; t.sm = 0; const c = Math.cos(t.r0), s = Math.sin(t.r0); for (const a of [-1, 1]) puff(t.x0 + a * .3 * c + .1 * s, 1.1 + t.y, t.z0 - a * .3 * s + .1 * c, .17 * k); }
 function dispatch(t, i){
-  const W = G.L.W / 2, H = G.L.H, L = RIG[t.len].total, sx = dockX(i), side = t.dir === 1 ? 1 : t.dir === 3 ? -1 : t.dir === 2 ? (t.tail[0] >= 0 ? 1 : -1) : 0, lane = side * (W + .68), pts = [t.tail];
-  let h;
-  if (t.dir === 0) { h = t.tail[0] > sx ? -1 : 1; pts.push([t.tail[0], ROAD_Z]); }
-  else { h = -side; if (t.dir === 2) pts.push([t.tail[0], H + .68], [lane, H + .68]); else pts.push([lane, t.tail[1]]); pts.push([lane, ROAD_Z]); }
+  /* straight ahead until it meets the lane around the lot, then around to the road and past its dock */
+  const X = G.L.W / 2 + .68, Z = G.L.H + .68, L = RIG[t.len].total, sx = dockX(i), dx = Math.sin(t.a), dz = Math.cos(t.a), pts = [t.tail];
+  const kx = Math.abs(dx) < .01 ? 1e9 : (Math.sign(dx) * X - t.x) / dx, kz = Math.abs(dz) < .01 ? 1e9 : ((dz > 0 ? Z : ROAD_Z) - t.z) / dz, k0 = Math.min(kx, kz), px = t.x + dx * k0, pz = t.z + dz * k0;
+  pts.push([px, pz]); let h;
+  if (kz <= kx && dz < 0) h = px > sx ? -1 : 1;
+  else { const side = kx < kz ? Math.sign(dx) : Math.abs(dx) > .25 ? Math.sign(dx) : px >= 0 ? 1 : -1; if (kz <= kx) pts.push([side * X, Z]); pts.push([side * X, ROAD_Z]); h = -side; }
   pts.push([sx + h * (1.05 + L), ROAD_Z]);
   const p1 = new Path(pts, .78), p2 = dockPath(i, h), far = (ROAD_Z - DOCK_TOP - .12) - .95 + .95 * Math.PI / 2 + .1 + L;
   t.inLot = false; t.state = 'drive'; t.dock = i; t.order = ++G.order; G.docks[i].truck = t; t.jx = t.jz = 0; const sw = t.swing; let last = L;
@@ -826,7 +983,7 @@ function leave(t){
   tween(.01, null, () => { if (d.truck === t) d.truck = null; save(); }, .3);
 }
 function bump(t, b){
-  if (t.busy) return; t.busy = true; const o = G.L.trucks[b.id], go = b.free + (t.len - RIG[t.len].total) / 2 + (o.dir % 2 === t.dir % 2 ? .12 : .06), dx = DX[t.dir], dz = DZ[t.dir], T1 = .1 + go * .055, L = RIG[t.len].total;
+  if (t.busy) return; t.busy = true; const o = G.L.trucks[b.id], go = b.free + .03, dx = Math.sin(t.a), dz = Math.cos(t.a), T1 = .1 + go * .055, L = RIG[t.len].total;
   tween(T1, k => poseOnPath(t, t.line, L + go * k * k), () => {
     sfx.bump(); sfx.horn(); if (navigator.vibrate) navigator.vibrate(25); const n = [t.x0 + dx * NOSE, t.z0 + dz * NOSE]; burst(n[0], n[1], 7); pop(n[0], 1.2, n[1], 'HONK!', '#fff');
     if (o.inLot) tween(.34, k => { const a = .09 * Math.sin(k * 19) * (1 - k); o.jx = dx * a; o.jz = dz * a; o.roll = a * .5; o.dirty = true; });
@@ -838,7 +995,7 @@ function shake(t){ if (t.busy) return; t.busy = true; tween(.32, k => { t.jx = .
 function tapTruck(t){
   if (G.over || G.paused || !t.inLot || t.busy) return; G.idle = 0; hideHand();
   if (G.mode === 'lift') return airlift(t);
-  const b = blockerOf(t, gridOf(G.L.trucks, G.L.W, G.L.H), G.L.W, G.L.H); if (b) return bump(t, b);
+  const b = blockerOf(t, G.L.trucks); if (b) return bump(t, b);
   const i = G.docks.findIndex(d => d.open && !d.truck);
   if (i < 0) { sfx.no(); shake(t); return say('All docks are full'); }
   hush(); dispatch(t, i);
@@ -895,7 +1052,7 @@ function win(){
   G.over = true; const n = S.level, bonus = 25 + Math.min(75, n * 3), total = G.L.queue.length, gift = n % 5 === 0; hideHand();
   S.level++; S.coins += bonus; if (gift) for (const k in S.b) S.b[k]++; S.run = null; save(false); sfx.win(); if (!calm) confetti();
   tween(.01, null, () => { hud(); $('lvlN').textContent = 'Level ' + n; show('Lot cleared!', `<p>${total} crates of produce, all on the road.</p><div class="big"><svg width="30" height="30" viewBox="0 0 28 28"><circle cx="14" cy="14" r="13" fill="#d98a00"/><circle cx="14" cy="13" r="12" fill="#ffc31f"/></svg>+${bonus} coins</div>${gift ? '<p>Bonus: one extra Repaint, Airlift and Sort.</p>' : ''}`,
-    [['Next level', 'go', () => { hide(); loadLevel(S.level); save(); }]]); }, 1.25);
+    [['Next level', 'go', () => { hide(); loadLevel(S.level); save(); greet(); }]]); }, 1.25);
 }
 function jam(){
   sfx.lose(); const c = G.q[0], shut = G.docks.findIndex(d => !d.open), p = dockPrice(), acts = [];
@@ -904,19 +1061,20 @@ function jam(){
   acts.push(['Try the level again', acts.length ? '' : 'go', restart], ['Look at the yard', '', () => { hide(); say('Use Sort or Airlift, or open a dock', 3500); }]);
   show('Docks are jammed', `<p>Next up is a ${NAME[c.c]} crate of ${PRODUCE[c.c][c.k]}, and no parked truck can take it.</p>`, acts);
 }
-const restart = () => { hide(); loadLevel(S.level); save(); };
+const greet = () => { const n = S.level; if (n > 10 && n % 10 === 1) say('New stop: ' + themeFor(n).name, 2600); else if (n > 4) say(G.L.name, 2000); };
+const restart = () => { hide(); loadLevel(S.level); save(); greet(); };
 
 /* ---------- power-ups ---------- */
 function spend(k){ if (S.b[k]) S.b[k]--; else if (S.coins >= COST[k]) S.coins -= COST[k]; else { sfx.no(); say(`${BNAME[k]} costs ${COST[k]} coins. You have ${S.coins}.`); return false; } hud(); return true; }
 function doPaint(){
   if (G.over || G.paused) return; const lot = G.L.trucks.filter(t => t.inLot && !t.busy); if (lot.length < 2) return say('Not enough trucks left to repaint'); if (!spend('paint')) return; G.jamSig = '';
-  const g = gridOf(G.L.trucks, G.L.W, G.L.H), open = t => !blockerOf(t, g, G.L.W, G.L.H), room = {}; G.docks.forEach(d => { if (d.truck) room[d.truck.color] = (room[d.truck.color] || 0) + d.truck.cap - d.truck.load; });
+  const open = t => !blockerOf(t, G.L.trucks), room = {}; G.docks.forEach(d => { if (d.truck) room[d.truck.color] = (room[d.truck.color] || 0) + d.truck.cap - d.truck.load; });
   const seen = {}, need = []; G.q.forEach((o, i) => { seen[o.c] = (seen[o.c] || 0) + 1; if (seen[o.c] > (room[o.c] || 0)) need.push([o.c, i]); });
   const taken = {}; // colors stay within one truck size, so the crate count always adds up
   for (const len of [3, 4, 2]) { const set = lot.filter(t => t.len === len), pool = set.map(t => t.color), front = set.filter(open).sort(() => Math.random() - .5), rest = set.filter(t => !front.includes(t)).sort(() => Math.random() - .5);
     for (const t of front) { let best = 0, bi = 1e9; pool.forEach((c, j) => { const f = need.find(n => n[0] === c && n[1] >= (taken[c] || 0)), at = f ? f[1] : 1e8; if (at < bi) { bi = at; best = j; } }); const c = pool.splice(best, 1)[0]; taken[c] = bi + t.cap; t.next = c; }
     rest.forEach(t => t.next = pool.splice(Math.floor(Math.random() * pool.length), 1)[0]); }
-  sfx.spray(); lot.forEach(t => { const a = t.rgb.clone(), b = col(HEX[t.next]); t.color = t.next; const dl = (t.z + t.x) * .018; tween(.36, k => { t.rgb.lerpColors(a, b, k); setRigColor(t); }, null, dl); if (Math.random() < .6) tween(.01, null, () => puff(t.x0, .9, t.z0, .24), dl); });
+  sfx.spray(); lot.forEach(t => { const a = t.rgb.clone(), b = col(HEX[t.next]); t.color = t.next; const dl = Math.max(0, t.z + t.x + G.L.W / 2) * .018; tween(.36, k => { t.rgb.lerpColors(a, b, k); setRigColor(t); }, null, dl); if (Math.random() < .6) tween(.01, null, () => puff(t.x0, .9, t.z0, .24), dl); });
   save();
 }
 function doSort(){
@@ -968,7 +1126,7 @@ function coach(dt){
   G.idle += dt; if (S.level > 3 || G.over || G.paused || G.mode || !G.q.length) return hideHand();
   if (G.idle < (S.level === 1 ? .9 : 6) || G.flights.length || G.docks.some(d => d.truck && d.truck.state !== 'docked')) { if (handOn && !handOn.inLot) hideHand(); return; }
   if (!handOn || !handOn.inLot) {
-    const c = G.q[0].c; if (G.docks.some(d => d.truck && d.truck.color === c && d.truck.load < d.truck.cap)) return; const g = gridOf(G.L.trucks, G.L.W, G.L.H), f = G.L.trucks.filter(t => t.inLot && !blockerOf(t, g, G.L.W, G.L.H));
+    const c = G.q[0].c; if (G.docks.some(d => d.truck && d.truck.color === c && d.truck.load < d.truck.cap)) return; const f = G.L.trucks.filter(t => t.inLot && !blockerOf(t, G.L.trucks));
     handOn = f.find(t => t.color === c); if (!handOn) return; $('hand').hidden = false; if (S.level === 1) say(`Next crate is ${NAME[c]}. Tap a ${NAME[c]} truck.`, 0);
   }
   const p = toScreen(handOn.x0, .7, handOn.z0); $('hand').style.transform = `translate(${p[0]}px,${p[1]}px)`;
@@ -978,14 +1136,14 @@ function coach(dt){
 cv.addEventListener('pointerdown', e => {
   audioOn(); if (G.paused || G.over) return; e.preventDefault();
   const [x, z] = toGround(e.clientX, e.clientY, .5); let best = null, bd = .42;
-  for (const t of G.L.trucks) if (t.inLot) { const v = t.dir % 2 === 0, w = v ? 1 : t.len, h = v ? t.len : 1, x0 = t.x - G.L.W / 2, dx = Math.max(x0 + .06 - x, 0, x - x0 - w + .06), dz = Math.max(t.z + .06 - z, 0, z - t.z - h + .06), d = Math.hypot(dx, dz); if (d < bd) { bd = d; best = t; } }
+  for (const t of G.L.trucks) if (t.inLot) { const s = Math.sin(t.a), c = Math.cos(t.a), ex = x - t.x, ez = z - t.z, d = Math.hypot(Math.max(Math.abs(ex * s + ez * c) - LONG[t.len] / 2, 0), Math.max(Math.abs(ex * c - ez * s) - .42, 0)); if (d < bd) { bd = d; best = t; } }
   if (best) return tapTruck(best);
   const [gx, gz] = toGround(e.clientX, e.clientY, 0);
   if (gz > DOCK_TOP && gz < -2.3) { const i = Math.round(gx / DOCK_PITCH + (NDOCK - 1) / 2), d = G.docks[i]; if (d && !d.open) { const p = dockPrice(); if (S.coins < p) { sfx.no(); return say(`A new dock costs ${p} coins. You have ${S.coins}.`); } show('Open dock ' + (i + 1) + '?', `<p>One more parking spot for the rest of this level.</p>`, [[`Open for ${p} coins`, 'go', () => { hide(); openDock(i); }], ['Not now', '', hide]]); } }
 });
 $('pause').onclick = () => { audioOn(); pauseMenu(); };
 $('bPaint').onclick = () => { audioOn(); doPaint(); }; $('bSort').onclick = () => { audioOn(); doSort(); }; $('bLift').onclick = () => { audioOn(); toggleLift(); };
-$('play').onclick = () => { audioOn(); sfx.horn(); $('title').hidden = true; clearTimeout(artT); document.body.classList.remove('intro'); G.paused = false; G.idle = 0; fitCamera(); };
+$('play').onclick = () => { audioOn(); sfx.horn(); $('title').hidden = true; clearTimeout(artT); document.body.classList.remove('intro'); G.paused = false; G.idle = 0; fitCamera(); if (!S.run || !S.run.out || !S.run.out.length) greet(); };
 addEventListener('keydown', e => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { if ($('modal').hidden && $('title').hidden) pauseMenu(); else if (!G.over && $('title').hidden) hide(); } });
 addEventListener('resize', () => { fitCamera(); layoutArt(); }); addEventListener('pointerup', audioOn);
 document.addEventListener('visibilitychange', () => { if (document.hidden) { save(); if (ac) ac.suspend().catch(() => {}); } else if (ac) ac.resume().catch(() => {}); });
