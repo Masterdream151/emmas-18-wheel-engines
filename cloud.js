@@ -73,10 +73,6 @@ const sync = strict => queue = queue.catch(() => {}).then(async () => {
 
 /* ---- screens ---- */
 document.head.insertAdjacentHTML("beforeend", `<style>
-.cloud #play{bottom:calc(var(--sb) + 62px)}
-#acHome{position:absolute;left:50%;bottom:calc(var(--sb) + 10px);transform:translateX(-50%);max-width:92vw;min-height:44px;padding:4px 16px 0;border-radius:22px;background:#14181cd9;color:#fff;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-@media (max-height:620px){.cloud #play{bottom:calc(var(--sb) + 54px)}#acHome{bottom:calc(var(--sb) + 5px)}}
-@media (min-aspect-ratio:1/1){.cloud #play{bottom:auto}#acHome{left:4vw;transform:none;bottom:auto;top:calc(16vh + min(37vw,460px)*.66 + 90px);max-width:min(37vw,460px)}}
 dialog.sign{border:0;margin:auto;max-height:calc(100dvh - 24px);overflow:auto;color:#fff;text-align:left;touch-action:pan-y}dialog.sign::backdrop{background:#0e141ab8}
 dialog.sign [hidden]{display:none!important}dialog.sign h2{font-size:29px;margin-bottom:8px}dialog.sign p{margin:0 0 12px;font-size:16px}
 #dlgAccount form{display:grid;gap:11px}#dlgAccount label{display:grid;gap:4px;font-size:15px}
@@ -109,7 +105,7 @@ document.body.insertAdjacentHTML("beforeend", `
 
 const label = () => me?.email ? "Your login" : "Log in to save on any phone";
 function draw() {
-  const who = me?.email || ""; if ($("acHome")) $("acHome").textContent = who ? `Logged in as ${who}` : label();
+  const who = me?.email || ""; if ($("acHome")) $("acHome").textContent = who || "Log in to save";
   $("acH").textContent = who ? "Your login" : "Log in"; $("acForm").hidden = !!who; $("acIn").hidden = !who; $("acWho").textContent = who;
   $("acState").textContent = fails ? "Online saving is having trouble and will try again soon. Your game is still saved on this device." : "Your game is saved online.";
 }
@@ -159,8 +155,8 @@ $("acSure").onsubmit = e => {
 async function start() {
   try { const t = sessionStorage.getItem(SAID); if (t) { sessionStorage.removeItem(SAID); Emma.say(t, 3200); } } catch { /* fine */ }
   cloud = await import("./firebase.bundle.js?v=1"); me = await cloud.ready();
-  const b = document.createElement("button"); b.id = "acHome"; b.onclick = open; $("title").append(b); document.body.classList.add("cloud"); draw(); Emma.layout();
-  Emma.account = open; Emma.accountLabel = label; sync();
+  const b = document.createElement("button"); b.id = "acHome"; b.className = "pill"; b.onclick = open; $("homeRow").append(b); draw(); Emma.layout();
+  Emma.loggedIn = () => !!me?.email; Emma.account = open; Emma.accountLabel = label; sync();
   setInterval(() => { if (working || mark(S) === last) return; const up = S.level !== lastLevel; if (up || Date.now() - lastTry >= EVERY) { lastLevel = S.level; sync(); } }, Math.min(EVERY, 3000));
   document.addEventListener("visibilitychange", () => { if (!working && (!document.hidden || mark(S) !== last)) sync(); });   // coming back looks for play on another phone
 }

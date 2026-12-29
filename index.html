@@ -107,12 +107,15 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
 #board .em{font:400 1.24em/.92 Yellowtail,"Brush Script MT",cursive;padding:.06em 0 0 .06em;color:#fff}
 #board .en{grid-column:1/-1;font-weight:900;font-size:1.13em;line-height:.86;padding-top:.06em;letter-spacing:.005em}
 #board svg{width:1.42em;height:1.42em;margin:-.12em -.02em -.2em 0;transform:rotate(9deg)}
-#play{position:absolute;left:50%;bottom:calc(var(--sb) + 22px);transform:translateX(-50%);width:min(76vw,300px);min-height:72px;margin:0;padding:8px 14px 4px;flex-direction:column;gap:0;font-size:29px;line-height:1.02;box-shadow:0 5px 0 #8f6600,0 12px 26px #0006}
+#play{position:absolute;left:50%;bottom:calc(var(--sb) + 64px);transform:translateX(-50%);width:min(76vw,300px);min-height:72px;margin:0;padding:8px 14px 4px;flex-direction:column;gap:0;font-size:29px;line-height:1.02;box-shadow:0 5px 0 #8f6600,0 12px 26px #0006}
+#homeRow{position:absolute;left:0;right:0;bottom:calc(var(--sb) + 10px);display:flex;justify-content:center;gap:8px;padding:0 10px}
+.pill{flex:0 1 auto;min-width:0;min-height:44px;padding:4px 16px 0;border-radius:22px;background:#14181cd9;color:#fff;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill:active{background:#14181c}#again{flex:none}
 #play small{font-size:16px;font-weight:800}
 #play:active{transform:translate(-50%,4px);box-shadow:0 1px 0 #8f6600}
-@media (max-height:620px){#board{top:calc(var(--st) + 14px);padding:14px 18px 10px}#board h1{font-size:clamp(44px,14vw,60px)}#play{bottom:calc(var(--sb) + 12px);min-height:60px;font-size:25px}}
+@media (max-height:620px){#board{top:calc(var(--st) + 14px);padding:14px 18px 10px}#board h1{font-size:clamp(44px,14vw,60px)}#play{bottom:calc(var(--sb) + 55px);min-height:60px;font-size:25px}#homeRow{bottom:calc(var(--sb) + 5px)}}
 @media (min-aspect-ratio:1/1){#board{left:4vw;transform:none;top:16vh;width:min(37vw,460px);padding:clamp(16px,2.2vw,30px) clamp(16px,2.2vw,30px) clamp(12px,1.6vw,22px)}#board h1{font-size:clamp(34px,6.2vw,81px)}
-  #play{left:4vw;transform:none;width:min(37vw,460px);bottom:auto;top:calc(16vh + min(37vw,460px)*.66)}#play:active{transform:translateY(4px)}}
+  #play{left:4vw;transform:none;width:min(37vw,460px);bottom:auto;top:calc(16vh + min(37vw,460px)*.66)}#play:active{transform:translateY(4px)}#homeRow{left:4vw;right:auto;bottom:auto;width:min(37vw,460px);padding:0;top:calc(16vh + min(37vw,460px)*.66 + 88px)}}
 #fail{position:fixed;inset:0;display:grid;place-items:center;background:#0b6b3a;color:#fff;padding:30px;text-align:center;font-size:19px}
 </style>
 <div id="title">
@@ -121,6 +124,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
     <svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="55" fill="#14181c"/><circle cx="60" cy="60" r="54" fill="none" stroke="#3a424a" stroke-width="7" stroke-dasharray="9.4 7.6"/><circle cx="60" cy="60" r="44" fill="#fff"/><circle cx="60" cy="60" r="41" fill="#ffc31f"/><text x="60" y="66" text-anchor="middle" font-family="Overpass,Arial,sans-serif" font-weight="900" font-size="46" fill="#14181c">18</text><text x="60" y="84" text-anchor="middle" font-family="Overpass,Arial,sans-serif" font-weight="900" font-size="18.5" fill="#14181c">WHEEL</text></svg>
     <span class="en">Engines</span></h1></div>
   <button class="btn go" id="play">Play<small id="tLvl">Level 1</small></button>
+  <div id="homeRow"><button class="pill" id="again">Restart game</button></div>
 </div>
 <div class="veil" id="modal" hidden><div class="sign card" id="box" role="dialog" aria-modal="true"></div></div>
 <div id="fail" hidden>This game needs 3D graphics, and they did not load here. Check your connection and reload the page.</div>
@@ -314,7 +318,7 @@ function patternFor(n){
 }
 
 function makeLevel(n, tryNo = 0){
-  const cfg = levelCfg(n), [name, draw] = n <= 4 ? PATTERNS[0] : patternFor(n), floor = n < 8 ? 10 : n < 20 ? 16 : 24; let best = null;
+  const cfg = levelCfg(n), [name, draw] = n <= 4 ? PATTERNS[0] : patternFor(n), floor = n <= 4 ? 4 : n < 8 ? 10 : n < 20 ? 16 : 24; let best = null;
   for (let k = 0; k < 6; k++) {                       // nearly always right the first time
     const r = makeRng(n * 7919 + 13 + tryNo * 104729 + k * 3571), big = n >= 1000 && n % 50 === 0 ? 17 : n === 18 ? 11 : n > 4 && n % 50 === 0 ? 14 : 0, W = big || Math.min(14, cfg.W + (k > 1 ? k - 1 : 0)), K = layout(r, W, big ? Math.round(W * (big > 14 ? .92 : 1.07)) : Math.round(cfg.H * W / cfg.W));
     draw(K); let list = K.list;
@@ -853,7 +857,8 @@ function initHeli(){
    ============================================================ */
 const $ = id => document.getElementById(id);
 const G = { L: null, docks: [], q: [], left: 0, over: false, paused: true, mode: null, lifting: 0, flights: [], order: 0, jamSig: '', idle: 0 };
-const S = { v: 1, level: 1, coins: 100, b: { paint: 2, lift: 2, sort: 3 }, sound: true, run: null };
+const newGame = () => ({ level: 1, coins: 100, b: { paint: 2, lift: 2, sort: 3 }, run: null });
+const S = { v: 1, ...newGame(), sound: true, born: 0 };   // born: when this game was started over, so an older game never replaces it
 const COST = { paint: 60, lift: 100, sort: 80 }, BNAME = { paint: 'Repaint', lift: 'Airlift', sort: 'Sort' };
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
@@ -863,7 +868,7 @@ const dockPrice = () => [80, 140, 220][Math.min(2, G.docks.filter(d => d.open).l
 const KEY = 'big-rig-harvest'; /* the game's first name: keep it, or everyone's saved progress is lost */ let cloud = null, cloudT = 0;
 let frozen = false;   // set just before the whole game is swapped for another save, so the old one can't be written over it
 function cleanSave(o){
-  if (!o || typeof o !== 'object' || !(o.level >= 1)) return null; const c = { v: 1, level: Math.floor(o.level), coins: Math.max(0, Math.floor(+o.coins) || 0), b: { ...S.b }, sound: typeof o.sound === 'boolean' ? o.sound : S.sound, run: o.run || null };
+  if (!o || typeof o !== 'object' || !(o.level >= 1)) return null; const c = { v: 1, level: Math.floor(o.level), coins: Math.max(0, Math.floor(+o.coins) || 0), b: { ...S.b }, sound: typeof o.sound === 'boolean' ? o.sound : S.sound, run: o.run || null, born: +o.born || 0 };
   for (const k in c.b) if (o.b && o.b[k] >= 0) c.b[k] = Math.floor(+o.b[k]); return c;
 }
 function takeSave(o){ const c = cleanSave(o); if (c) Object.assign(S, c); return !!c; }
@@ -876,14 +881,14 @@ function save(run = true){
   if (cloud) { clearTimeout(cloudT); cloudT = setTimeout(() => cloud.set(JSON.parse(JSON.stringify(S))).catch(() => {}), 2500); }
 }
 /* what cloud.js needs from the game. cloud.js only runs on the website version */
-const Emma = window.Emma = { S, key: KEY, fresh: true, clean: cleanSave, save: () => save(), freeze: () => { frozen = true; }, layout: () => layoutArt(), say: (t, ms) => say(t, ms), account: null, accountLabel: null,
+const Emma = window.Emma = { S, key: KEY, fresh: true, clean: cleanSave, save: () => save(), freeze: () => { frozen = true; }, layout: () => layoutArt(), say: (t, ms) => say(t, ms), account: null, accountLabel: null, loggedIn: null,
   hold: () => { const was = G.paused; G.paused = true; return () => { G.paused = was; }; } };
 async function linkCloud(){
   try {
     if (!window.claude || !claude.use) return; const [db, user] = await Promise.all([claude.use('db'), claude.use('user')]); if (!db || !user) return;
     const id = await user.id(); if (!id) return; const doc = db.doc('data/users/' + id + '/save'), snap = await doc.get();
     if (snap.metadata && snap.metadata.fromCache && !snap.exists) return;
-    if (snap.exists && snap.data().level > S.level && !$('title').hidden) { takeSave(JSON.parse(JSON.stringify(snap.data()))); loadLevel(S.level, S.run); }
+    const far = snap.exists && snap.data(), age = far ? (+far.born || 0) - S.born : 0; if (far && (age > 0 || (age === 0 && far.level > S.level)) && !$('title').hidden) { takeSave(JSON.parse(JSON.stringify(snap.data()))); loadLevel(S.level, S.run); }
     cloud = doc;
   } catch (e) {}
 }
@@ -1113,7 +1118,20 @@ function openDock(i){ const p = dockPrice(); if (S.coins < p) { sfx.no(); return
 
 /* ---------- menus ---------- */
 function show(title, html, acts){ G.paused = true; const b = $('box'); b.innerHTML = '<h2></h2>' + html; b.firstChild.textContent = title; for (const [label, cls, fn] of acts) { const e = document.createElement('button'); e.className = 'btn ' + cls; e.textContent = label; e.onclick = () => { audioOn(); fn(e); }; b.append(e); } $('modal').hidden = false; b.querySelector('.btn').focus({ preventScroll: true }); }
-function hide(){ $('modal').hidden = true; G.paused = false; }
+function hide(){ $('modal').hidden = true; G.paused = !$('title').hidden; }   // the yard stays asleep behind the home screen
+/* a yes or no question. The buttons wait a moment, so a quick double tap can't answer the next question too */
+function yesNo(title, html, yes){
+  show(title, html, [['Yes', '', yes], ['No', 'go', hide]]); const b = $('box'), row = document.createElement('div'), btns = [...b.querySelectorAll('.btn')]; row.className = 'row'; row.append(...btns); b.append(row);
+  btns.forEach(e => e.disabled = true); setTimeout(() => { btns.forEach(e => e.disabled = false); if (b.contains(btns[1])) btns[1].focus({ preventScroll: true }); }, 450);
+}
+function askRestart(){
+  yesNo('Are you sure you want to restart at level 1?', `<p>You're on level ${S.level} with ${plural(S.coins, 'coin')}. Your level, coins and power-ups all start over${Emma.loggedIn && Emma.loggedIn() ? ', and so does your online save' : ''}.</p>`,
+    () => yesNo('ARE YOU SURE?', "<p>You can't get this game back.</p>", startOver));
+}
+function startOver(){
+  hide(); Object.assign(S, newGame(), { born: Date.now() }); loadLevel(1); save(); if (cloud) { clearTimeout(cloudT); cloud.set(JSON.parse(JSON.stringify(S))).catch(() => {}); }
+  begin(); say("New game! You're back at level 1.", 2400);
+}
 function pauseMenu(){
   if (G.over || !$('modal').hidden) return; G.mode = null; hush(); hud();
   show('Paused', '<p>Tap a truck to drive it out the way its arrow points. Park colors that match the crates at the front of the belt. Bobtails haul 4 crates, short trailers 6, full rigs 10.</p><claude-share style="--claude-color:#fff"></claude-share>',
@@ -1143,8 +1161,10 @@ cv.addEventListener('pointerdown', e => {
 });
 $('pause').onclick = () => { audioOn(); pauseMenu(); };
 $('bPaint').onclick = () => { audioOn(); doPaint(); }; $('bSort').onclick = () => { audioOn(); doSort(); }; $('bLift').onclick = () => { audioOn(); toggleLift(); };
-$('play').onclick = () => { audioOn(); sfx.horn(); $('title').hidden = true; clearTimeout(artT); document.body.classList.remove('intro'); G.paused = false; G.idle = 0; fitCamera(); if (!S.run || !S.run.out || !S.run.out.length) greet(); };
-addEventListener('keydown', e => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { if ($('modal').hidden && $('title').hidden) pauseMenu(); else if (!G.over && $('title').hidden) hide(); } });
+function begin(){ sfx.horn(); $('title').hidden = true; clearTimeout(artT); document.body.classList.remove('intro'); G.paused = false; G.idle = 0; fitCamera(); if (!S.run || !S.run.out || !S.run.out.length) greet(); }
+$('play').onclick = () => { audioOn(); begin(); };
+$('again').onclick = () => { audioOn(); askRestart(); };
+addEventListener('keydown', e => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { if ($('modal').hidden && $('title').hidden) pauseMenu(); else if (!G.over && !$('modal').hidden) hide(); } });
 addEventListener('resize', () => { fitCamera(); layoutArt(); }); addEventListener('pointerup', audioOn);
 document.addEventListener('visibilitychange', () => { if (document.hidden) { save(); if (ac) ac.suspend().catch(() => {}); } else if (ac) ac.resume().catch(() => {}); });
 
@@ -1197,6 +1217,6 @@ buildArt();
 if (typeof THREE === 'undefined') $('fail').hidden = false;
 else { const hot = window.claude && window.claude.hot; if (hot && hot.snapshot) hot.snapshot(() => { save(); return JSON.parse(JSON.stringify(S)); }); if (hot && hot.ready) hot.ready(start); else start(hot && hot.data); }
 </script>
-<script type="module">/* online saves and login: website version only */ if (!window.claude && location.protocol.startsWith("http")) import("./cloud.js?v=1").catch(() => {});</script>
+<script type="module">/* online saves and login: website version only */ if (!window.claude && location.protocol.startsWith("http")) import("./cloud.js?v=2").catch(() => {});</script>
 </body>
 </html>

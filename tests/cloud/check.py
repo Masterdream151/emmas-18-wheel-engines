@@ -39,6 +39,8 @@ with sync_playwright() as p:
     R('asks when both moved on',vis(B,'#dlgKeep')); B.screenshot(path='shots/6-keep.png'); B.keyboard.press('Escape'); R('cannot skip it by accident',vis(B,'#dlgKeep'))
     if vis(B,'#dlgKeep'): B.click('#keepHere')
     B.wait_for_timeout(2000); R('kept the picked game',ctl()['docs'][0][1]==500); back(A); R('A follows',coins(A)==500)
+    def restart(g): g.reload(); g.wait_for_timeout(2200); g.click('#again'); g.wait_for_timeout(600); g.click('#box >> text=Yes'); g.wait_for_timeout(600); t=g.inner_text('#box h2'); g.click('#box >> text=Yes'); g.wait_for_timeout(4500); return t
+    R('restart asks twice',restart(B)=='ARE YOU SURE?'); R('restart goes to level 1',(level(B),coins(B))==(1,100)); R('online save restarts too',ctl()['docs'][0][1:]==[100,1]); B.reload(); B.wait_for_timeout(3000); R('old game does not come back',(level(B),coins(B))==(1,100)); back(A); R('other phone follows the restart',(level(A),coins(A))==(1,100)); play(A,500,9); back(B)
     C=phone(360,620); play(C,77); fill(C,E,P,'#acLogin'); C.wait_for_timeout(900); R('guest with progress is asked',vis(C,'#dlgKeep')); C.screenshot(path='shots/7-small.png'); C.click('#keepFar'); C.wait_for_timeout(3200); R('picked the online game',coins(C)==500)
     acct(C); C.click('#acOut'); C.wait_for_timeout(200); C.screenshot(path='shots/8-out.png'); C.click('#acYes'); C.wait_for_timeout(3200); R('logged out, new game here, save safe',level(C)==1 and any(x[1]==500 for x in ctl()['docs'])); fill(C,E,P,'#acLogin'); C.wait_for_timeout(3200); R('log back in',coins(C)==500)
     D=phone(); acct(D); D.fill('#acEmail',E); D.click('#acForgot'); D.wait_for_timeout(1000); R('reset link sent','reset link' in msg(D))

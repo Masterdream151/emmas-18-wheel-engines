@@ -27,6 +27,10 @@ To add a pattern, add a line to `PATTERNS` in `index.html`. If existing layouts 
 - **Airlift** sends a helicopter for any truck, even a blocked one.
 - **Sort** moves the crates your parked trucks need to the front.
 
+## Starting over
+
+**Restart game** on the home screen asks twice, then sets the level, coins and power-ups back to the beginning. The online save starts over too.
+
 ## Online saves and login
 
 This works on the website version only.
